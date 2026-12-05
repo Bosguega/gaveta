@@ -1,7 +1,7 @@
 import { Modal } from "../../ui/Modal";
 import type { DuplicateModalProps } from "../../../types/scanner";
 
-export function DuplicateModal({ duplicateReceipt, existingReceipt, onCancel, onForceSave, matchLevel = "exact" }: DuplicateModalProps) {
+export function DuplicateModal({ existingReceipt, onCancel, onForceSave, matchLevel = "exact" }: DuplicateModalProps) {
   const isProbable = matchLevel === "probable";
 
   return (
