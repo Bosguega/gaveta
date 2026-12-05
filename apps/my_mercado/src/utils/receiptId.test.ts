@@ -178,9 +178,9 @@ describe("matchReceiptsByContent (cruzamento entre fontes)", () => {
     expect(matchReceiptsByContent(legacyWithDiscount, existingQr)).toBe("exact");
   });
 
-  it("considera 00:00:00 como horário desconhecido e compara pelo dia", () => {
+  it("considera 00:00:00 como horário desconhecido e pede confirmação", () => {
     const candidateNoTime = { ...baseGallery, date: "10/09/2026 00:00:00" };
-    expect(matchReceiptsByContent(candidateNoTime, existingQr)).toBe("exact");
+    expect(matchReceiptsByContent(candidateNoTime, existingQr)).toBe("probable");
   });
 
   it("não considera compras em dias diferentes como duplicatas prováveis", () => {
@@ -212,10 +212,15 @@ describe("matchReceiptsByContent (cruzamento entre fontes)", () => {
     expect(matchReceiptsByContent(baseGallery, withoutDate)).toBeNull();
   });
 
-  it("trata nota sem horário sem gerar falso negativo", () => {
+  it("trata notas sem horário como possíveis duplicatas, não como exatas", () => {
     const candidateNoTime = { ...baseGallery, date: "10/09/2026 00:00:00" };
     const existingNoTime = { ...existingQr, date: "10/09/2026 00:00:00" };
-    expect(matchReceiptsByContent(candidateNoTime, existingNoTime)).toBe("exact");
+    expect(matchReceiptsByContent(candidateNoTime, existingNoTime)).toBe("probable");
+  });
+
+  it("rejeita datas impossíveis em vez de normalizá-las", () => {
+    const invalidDate = { ...existingQr, date: "31/02/2026 14:31:00" };
+    expect(matchReceiptsByContent(baseGallery, invalidDate)).toBeNull();
   });
 
   it("não corresponde apenas por total igual sem evidências (estabelecimento igual, itens totalmente distintos e data distante)", () => {
