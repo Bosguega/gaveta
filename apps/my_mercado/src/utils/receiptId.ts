@@ -230,8 +230,6 @@ export function matchReceiptsByContent(
   // suficiente para uma correspondência que ainda pode pedir confirmação.
   if (candidateHasTime && existingHasTime && diff > dateWindowMs) return null;
 
-  const dateStrong = true;
-
   // Evidências adicionais: quantidade de itens e nomes normalizados.
   const candidateNames = new Set(
     (candidate.items || []).map((i) => normalizeMatchKey(i.normalized_name || i.name)).filter(Boolean),
