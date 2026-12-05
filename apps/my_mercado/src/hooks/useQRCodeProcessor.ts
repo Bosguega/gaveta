@@ -45,6 +45,7 @@ export function useQRCodeProcessor(saveReceipt: SaveReceiptFn) {
   const setCurrentReceipt = useScannerStore((state) => state.setCurrentReceipt);
   const setPendingDictionaryEntries = useScannerStore((state) => state.setPendingDictionaryEntries);
   const setDuplicateReceipt = useScannerStore((state) => state.setDuplicateReceipt);
+  const setDuplicateExistingReceipt = useScannerStore((state) => state.setDuplicateExistingReceipt);
   const setDuplicateMatchLevel = useScannerStore((state) => state.setDuplicateMatchLevel);
   const setError = useScannerStore((state) => state.setError);
 
@@ -60,6 +61,7 @@ export function useQRCodeProcessor(saveReceipt: SaveReceiptFn) {
         if (isDuplicateResult(result)) {
           logger.info('QRProcessor', 'Nota duplicada detectada');
           setDuplicateReceipt(receipt);
+          setDuplicateExistingReceipt(result.existingReceipt);
           setDuplicateMatchLevel(result.contentMatchLevel ?? 'exact');
           notify.nfceDuplicate(result.existingReceipt.date.split(' ')[0]);
         } else if (isSuccessResult(result)) {
@@ -80,7 +82,7 @@ export function useQRCodeProcessor(saveReceipt: SaveReceiptFn) {
         // O loading é desligado externamente
       }
     },
-    [saveReceipt, setCurrentReceipt, setDuplicateReceipt, setDuplicateMatchLevel, setError],
+    [saveReceipt, setCurrentReceipt, setDuplicateReceipt, setDuplicateExistingReceipt, setDuplicateMatchLevel, setError],
   );
 
   const processRawText = useCallback(
