@@ -189,6 +189,7 @@ export interface ReceiptResultProps {
  */
 export interface DuplicateModalProps {
   duplicateReceipt: Receipt;
+  existingReceipt: Receipt;
   onCancel: () => void;
   onForceSave: () => void;
   /**
