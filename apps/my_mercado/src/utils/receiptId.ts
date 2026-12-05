@@ -205,19 +205,32 @@ export function matchReceiptsByContent(
 
   const candidateMs = parseBrDateToMs(candidate.date);
   const existingMs = parseBrDateToMs(existing.date);
-  let dateStrong = false;
-  if (candidateMs !== null && existingMs !== null) {
-    const diff = Math.abs(candidateMs - existingMs);
-    const candidateHasTime = hasTimeComponent(candidate.date);
-    const existingHasTime = hasTimeComponent(existing.date);
-    if (candidateHasTime && existingHasTime) {
-      dateStrong = diff <= dateWindowMs;
-    } else {
-      // Quando uma das fontes não informa a hora, só consideramos a data
-      // do calendário. Uma janela móvel de 24h poderia unir dias diferentes.
-      dateStrong = candidate.date.slice(0, 10) === existing.date.slice(0, 10);
-    }
-  }
+
+  // Sem duas datas válidas não há base segura para cruzar fontes por conteúdo.
+  // A reimportação da mesma NFC-e continua coberta pela correspondência por ID.
+  if (candidateMs === null || existingMs === null) return null;
+
+  const candidateDate = new Date(candidateMs);
+  const existingDate = new Date(existingMs);
+  const sameCalendarDay =
+    candidateDate.getFullYear() === existingDate.getFullYear() &&
+    candidateDate.getMonth() === existingDate.getMonth() &&
+    candidateDate.getDate() === existingDate.getDate();
+
+  // Compras recorrentes em dias diferentes nunca são duplicatas por conteúdo.
+  if (!sameCalendarDay) return null;
+
+  const candidateHasTime = hasTimeComponent(candidate.date);
+  const existingHasTime = hasTimeComponent(existing.date);
+  const diff = Math.abs(candidateMs - existingMs);
+
+  // Quando os dois horários são conhecidos, exigimos proximidade real.
+  // Isso evita confundir duas compras iguais feitas em momentos diferentes
+  // do mesmo dia. Se uma fonte não informar a hora, o dia serve como evidência
+  // suficiente para uma correspondência que ainda pode pedir confirmação.
+  if (candidateHasTime && existingHasTime && diff > dateWindowMs) return null;
+
+  const dateStrong = true;
 
   // Evidências adicionais: quantidade de itens e nomes normalizados.
   const candidateNames = new Set(
