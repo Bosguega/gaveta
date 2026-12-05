@@ -22,7 +22,7 @@ export function DuplicateModal({ duplicateReceipt, existingReceipt, onCancel, on
           ) : (
             <>
               Esta nota fiscal já está no seu histórico desde{" "}
-              <strong className="text-amber-400">{duplicateReceipt.date}</strong>.
+              <strong className="text-amber-400">{existingReceipt.date}</strong>.
             </>
           )}
         </p>
