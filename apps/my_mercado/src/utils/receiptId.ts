@@ -240,6 +240,7 @@ export function matchReceiptsByContent(
   // Isso evita confundir duas compras iguais feitas em momentos diferentes
   // do mesmo dia. Se faltar algum horário, o resultado será apenas provável
   // e exigirá confirmação antes de substituir a nota.
+  if (bothTimesKnown && diff > dateWindowMs) return null;
 
   // Evidências adicionais: quantidade de itens e nomes normalizados.
   const candidateNames = new Set(
