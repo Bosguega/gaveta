@@ -181,11 +181,11 @@ function receiptTotal(receipt: Receipt): number {
  * adicionais. NÃO exige igualdade de quantidade de itens.
  *
  * Retorna:
- * - "exact": estabelecimento + total + item em comum e data forte (horário
- *   próximo quando conhecido, ou mesmo dia quando a hora não foi informada).
- * - "probable": estabelecimento + total batem, apoiados por evidências
- *   (quantidade de itens e/ou nomes), mas sem data forte.
- * - null: sem correspondência confiável.
+ * - "exact": estabelecimento + total + item em comum, com datas do mesmo dia
+ *   e horários dentro da tolerância quando ambos são conhecidos.
+ * - "probable": datas compatíveis e estabelecimento + total batem, apoiados por
+ *   evidências adicionais (quantidade de itens e/ou nomes).
+ * - null: datas incompatíveis/indisponíveis ou sem correspondência confiável.
  */
 export function matchReceiptsByContent(
   candidate: Receipt,
@@ -245,7 +245,7 @@ export function matchReceiptsByContent(
 
   // Correspondência exata exige também algum item em comum.
   // Estabelecimento + data + total, isoladamente, pode coincidir em compras distintas.
-  if (totalMatches && dateStrong && nameEvidence) return 'exact';
+  if (totalMatches && nameEvidence) return 'exact';
 
   // Total igual nunca é prova única — exigimos evidência adicional.
   if (totalMatches && (nameEvidence || sameItemCount)) return 'probable';
