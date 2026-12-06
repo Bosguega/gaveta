@@ -14,6 +14,7 @@ interface ScanSlice {
   scanning: boolean;
   error: string | null;
   duplicateReceipt: Receipt | null;
+  duplicateExistingReceipt: Receipt | null;
   duplicateMatchLevel: "exact" | "probable" | null;
   isSaving: boolean;
   isScannerEntryActive: boolean;
@@ -29,6 +30,7 @@ interface ScanActions {
   setScanning: (value: boolean) => void;
   setError: (value: string | null) => void;
   setDuplicateReceipt: (value: Receipt | null) => void;
+  setDuplicateExistingReceipt: (value: Receipt | null) => void;
   setDuplicateMatchLevel: (value: "exact" | "probable" | null) => void;
   setIsSaving: (value: boolean) => void;
   setIsScannerEntryActive: (value: boolean) => void;
@@ -98,6 +100,7 @@ const initialScanState: ScanSlice = {
   scanning: false,
   error: null,
   duplicateReceipt: null,
+  duplicateExistingReceipt: null,
   duplicateMatchLevel: null,
   isSaving: false,
   isScannerEntryActive: false,
@@ -142,6 +145,7 @@ export const useScannerStore = create<ScannerState>()((set) => ({
   setScanning: (value) => set({ scanning: value }),
   setError: (value) => set({ error: value }),
   setDuplicateReceipt: (value) => set({ duplicateReceipt: value }),
+  setDuplicateExistingReceipt: (value) => set({ duplicateExistingReceipt: value }),
   setDuplicateMatchLevel: (value) => set({ duplicateMatchLevel: value }),
   setIsSaving: (value) => set({ isSaving: value }),
   setIsScannerEntryActive: (value) => set({ isScannerEntryActive: value }),

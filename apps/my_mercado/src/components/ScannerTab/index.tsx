@@ -29,6 +29,8 @@ function ScannerTab() {
   const setCurrentReceipt = useScannerStore((state) => state.setCurrentReceipt);
   const setDuplicateReceipt = useScannerStore((state) => state.setDuplicateReceipt);
   const duplicateMatchLevel = useScannerStore((state) => state.duplicateMatchLevel);
+  const duplicateExistingReceipt = useScannerStore((state) => state.duplicateExistingReceipt);
+  const setDuplicateExistingReceipt = useScannerStore((state) => state.setDuplicateExistingReceipt);
   const { data: establishmentEntries = [] } = useEstablishmentDictionaryQuery();
   const upsertEstablishment = useUpsertEstablishmentDictionaryEntry();
   const establishmentKeys = useRef(new Set(establishmentEntries.map((e) => normalizeKey(e.establishment))));
@@ -310,6 +312,7 @@ function ScannerTab() {
       await persistPendingDictionaryEntries(result.receipt);
       setCurrentReceipt(result.receipt);
       setDuplicateReceipt(null);
+      setDuplicateExistingReceipt(null);
       notify.success('Nota atualizada com sucesso!');
       // Resetar após breve delay
       setTimeout(() => {
@@ -317,7 +320,7 @@ function ScannerTab() {
         stopCamera();
       }, 1000);
     }
-  }, [duplicateReceipt, saveReceipt, setCurrentReceipt, setDuplicateReceipt, stopCamera, persistPendingDictionaryEntries]);
+  }, [duplicateReceipt, saveReceipt, setCurrentReceipt, setDuplicateReceipt, setDuplicateExistingReceipt, stopCamera, persistPendingDictionaryEntries]);
 
   // Calcular total do receipt
   const calculateTotal = useCallback(
@@ -408,7 +411,11 @@ function ScannerTab() {
       {duplicateReceipt && (
         <DuplicateModal
           duplicateReceipt={duplicateReceipt}
-          onCancel={() => handleSetDuplicateReceipt(null)}
+          existingReceipt={duplicateExistingReceipt ?? duplicateReceipt}
+          onCancel={() => {
+            handleSetDuplicateReceipt(null);
+            setDuplicateExistingReceipt(null);
+          }}
           onForceSave={handleForceSaveDuplicate}
           matchLevel={duplicateMatchLevel ?? "exact"}
         />

@@ -10,18 +10,28 @@ const duplicateReceipt: Receipt = {
   items: [],
 };
 
+const existingReceipt: Receipt = {
+  id: "r-existing",
+  establishment: "Mercado X",
+  date: "09/09/2026 14:30:00",
+  items: [],
+};
+
 describe("DuplicateModal", () => {
   it("correspondência exata (padrão): mostra 'Nota Já Existente' e 'Atualizar Nota'", () => {
     const onForceSave = vi.fn();
     render(
       <DuplicateModal
         duplicateReceipt={duplicateReceipt}
+        existingReceipt={existingReceipt}
         onCancel={vi.fn()}
         onForceSave={onForceSave}
       />,
     );
 
     expect(screen.getByText("Nota Já Existente")).toBeInTheDocument();
+    expect(screen.getByText("09/09/2026 14:30:00")).toBeInTheDocument();
+    expect(screen.queryByText("10/09/2026 14:30:00")).not.toBeInTheDocument();
     expect(screen.queryByText("Possível Nota Duplicada")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /Atualizar Nota/i }));
@@ -33,6 +43,7 @@ describe("DuplicateModal", () => {
     render(
       <DuplicateModal
         duplicateReceipt={duplicateReceipt}
+        existingReceipt={existingReceipt}
         onCancel={vi.fn()}
         onForceSave={onForceSave}
         matchLevel="probable"

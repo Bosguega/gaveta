@@ -1,7 +1,7 @@
 import { Modal } from "../../ui/Modal";
 import type { DuplicateModalProps } from "../../../types/scanner";
 
-export function DuplicateModal({ duplicateReceipt, onCancel, onForceSave, matchLevel = "exact" }: DuplicateModalProps) {
+export function DuplicateModal({ existingReceipt, onCancel, onForceSave, matchLevel = "exact" }: DuplicateModalProps) {
   const isProbable = matchLevel === "probable";
 
   return (
@@ -16,13 +16,13 @@ export function DuplicateModal({ duplicateReceipt, onCancel, onForceSave, matchL
           {isProbable ? (
             <>
               Encontramos uma nota que pode representar a mesma compra, registrada por outro método
-              em <strong className="text-amber-400">{duplicateReceipt.date}</strong>. Atualizar irá
+              em <strong className="text-amber-400">{existingReceipt.date}</strong>. Atualizar irá
               substituir essa nota.
             </>
           ) : (
             <>
               Esta nota fiscal já está no seu histórico desde{" "}
-              <strong className="text-amber-400">{duplicateReceipt.date}</strong>.
+              <strong className="text-amber-400">{existingReceipt.date}</strong>.
             </>
           )}
         </p>

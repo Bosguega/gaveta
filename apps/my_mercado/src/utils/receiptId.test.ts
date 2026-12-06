@@ -178,32 +178,52 @@ describe("matchReceiptsByContent (cruzamento entre fontes)", () => {
     expect(matchReceiptsByContent(legacyWithDiscount, existingQr)).toBe("exact");
   });
 
-  it("considera 00:00:00 como horário desconhecido e compara pelo dia", () => {
+  it("considera 00:00:00 como horário desconhecido e pede confirmação", () => {
     const candidateNoTime = { ...baseGallery, date: "10/09/2026 00:00:00" };
-    expect(matchReceiptsByContent(candidateNoTime, existingQr)).toBe("exact");
+    expect(matchReceiptsByContent(candidateNoTime, existingQr)).toBe("probable");
   });
 
-  it("não considera datas de dias diferentes como correspondência exata sem horário", () => {
+  it("não considera compras em dias diferentes como duplicatas prováveis", () => {
     const candidateNoTime = { ...baseGallery, date: "10/09/2026 00:00:00" };
     const nextDay = { ...existingQr, date: "11/09/2026 00:00:00" };
-    expect(matchReceiptsByContent(candidateNoTime, nextDay)).toBe("probable");
+    expect(matchReceiptsByContent(candidateNoTime, nextDay)).toBeNull();
   });
 
-  it("marca provável quando data está fora da janela mas há evidências", () => {
+  it("não confunde duas compras iguais feitas em horários diferentes no mesmo dia", () => {
     const other = {
       ...existingQr,
-      date: "10/09/2026 20:00:00", // horas de diferença
+      date: "10/09/2026 20:00:00",
     };
-    expect(matchReceiptsByContent(baseGallery, other)).toBe("probable");
+    expect(matchReceiptsByContent(baseGallery, other)).toBeNull();
   });
 
-  it("trata nota sem horário sem gerar falso negativo", () => {
+  it("aceita pequena diferença de horário dentro da tolerância", () => {
+    const nearby = { ...existingQr, date: "10/09/2026 14:34:00" };
+    expect(matchReceiptsByContent(baseGallery, nearby)).toBe("exact");
+  });
+
+  it("rejeita diferença de horário acima da tolerância", () => {
+    const outsideWindow = { ...existingQr, date: "10/09/2026 14:36:00" };
+    expect(matchReceiptsByContent(baseGallery, outsideWindow)).toBeNull();
+  });
+
+  it("não cruza fontes por conteúdo quando alguma data é inválida ou ausente", () => {
+    const withoutDate = { ...existingQr, date: "" };
+    expect(matchReceiptsByContent(baseGallery, withoutDate)).toBeNull();
+  });
+
+  it("trata notas sem horário como possíveis duplicatas, não como exatas", () => {
     const candidateNoTime = { ...baseGallery, date: "10/09/2026 00:00:00" };
     const existingNoTime = { ...existingQr, date: "10/09/2026 00:00:00" };
-    expect(matchReceiptsByContent(candidateNoTime, existingNoTime)).toBe("exact");
+    expect(matchReceiptsByContent(candidateNoTime, existingNoTime)).toBe("probable");
   });
 
-  it("não corresponde apenas por total igual sem evidências (estabelecimento igual, itens totally distintos e data distante)", () => {
+  it("rejeita datas impossíveis em vez de normalizá-las", () => {
+    const invalidDate = { ...existingQr, date: "31/02/2026 14:31:00" };
+    expect(matchReceiptsByContent(baseGallery, invalidDate)).toBeNull();
+  });
+
+  it("não corresponde apenas por total igual sem evidências (estabelecimento igual, itens totalmente distintos e data distante)", () => {
     const candidate: Receipt = {
       id: "img-x",
       establishment: "MERCADO A",
@@ -216,13 +236,20 @@ describe("matchReceiptsByContent (cruzamento entre fontes)", () => {
       date: "05/06/2026 22:00:00", // muito distante
       items: [{ name: "ITEM DOIS", quantity: 1, price: 10, total: 10 }], // mesmo total, 1 item
     };
-    // mesmo total + mesma contagem de itens => "probable" (evidência de contagem),
-    // mas NUNCA "exact". Confirma que data distante não vira exata.
-    expect(matchReceiptsByContent(candidate, existing)).toBe("probable");
+    // Mesmo total e quantidade não superam a incompatibilidade de data.
+    expect(matchReceiptsByContent(candidate, existing)).toBeNull();
   });
 
   it("findContentMatch prioriza exact sobre probable", () => {
-    const probableOne = { ...existingQr, id: "qr-prob", date: "10/09/2026 23:00:00" };
+    const probableOne = {
+      ...existingQr,
+      id: "qr-prob",
+      date: "10/09/2026 14:32:00",
+      items: [
+        { name: "LEITE INTEGRAL", quantity: 1, price: 20, total: 20 },
+        { name: "PÃO FRANCÊS", quantity: 1, price: 24.9, total: 24.9 },
+      ],
+    };
     const exactOne = { ...existingQr, id: "qr-exact", date: "10/09/2026 14:31:00" };
     const result = findContentMatch(baseGallery, [probableOne, exactOne]);
     expect(result?.level).toBe("exact");

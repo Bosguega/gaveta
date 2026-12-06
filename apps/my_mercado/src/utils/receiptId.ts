@@ -149,14 +149,25 @@ function parseBrDateToMs(dateStr: string): number | null {
   );
   if (!match) return null;
   const [, dd, mm, yyyy, hh, min, ss] = match;
-  const d = new Date(
-    Number(yyyy),
-    Number(mm) - 1,
-    Number(dd),
-    Number(hh || '0'),
-    Number(min || '0'),
-    Number(ss || '0'),
-  );
+  const year = Number(yyyy);
+  const month = Number(mm);
+  const day = Number(dd);
+  const hour = Number(hh || '0');
+  const minute = Number(min || '0');
+  const second = Number(ss || '0');
+  const d = new Date(year, month - 1, day, hour, minute, second);
+
+  // Date() normaliza datas impossíveis (ex.: 31/02); rejeitá-las evita
+  // transformar uma leitura incorreta em uma data aparentemente válida.
+  if (
+    d.getFullYear() !== year ||
+    d.getMonth() !== month - 1 ||
+    d.getDate() !== day ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) return null;
+
   return d.getTime();
 }
 
@@ -181,11 +192,11 @@ function receiptTotal(receipt: Receipt): number {
  * adicionais. NÃO exige igualdade de quantidade de itens.
  *
  * Retorna:
- * - "exact": estabelecimento + total + item em comum e data forte (horário
- *   próximo quando conhecido, ou mesmo dia quando a hora não foi informada).
- * - "probable": estabelecimento + total batem, apoiados por evidências
- *   (quantidade de itens e/ou nomes), mas sem data forte.
- * - null: sem correspondência confiável.
+ * - "exact": estabelecimento + total + item em comum, com os dois horários
+ *   conhecidos e dentro da tolerância.
+ * - "probable": mesmo dia, mas falta horário em alguma fonte, ou há evidências
+ *   incompletas de conteúdo; exige confirmação antes de substituir.
+ * - null: datas incompatíveis/indisponíveis ou sem correspondência confiável.
  */
 export function matchReceiptsByContent(
   candidate: Receipt,
@@ -205,19 +216,31 @@ export function matchReceiptsByContent(
 
   const candidateMs = parseBrDateToMs(candidate.date);
   const existingMs = parseBrDateToMs(existing.date);
-  let dateStrong = false;
-  if (candidateMs !== null && existingMs !== null) {
-    const diff = Math.abs(candidateMs - existingMs);
-    const candidateHasTime = hasTimeComponent(candidate.date);
-    const existingHasTime = hasTimeComponent(existing.date);
-    if (candidateHasTime && existingHasTime) {
-      dateStrong = diff <= dateWindowMs;
-    } else {
-      // Quando uma das fontes não informa a hora, só consideramos a data
-      // do calendário. Uma janela móvel de 24h poderia unir dias diferentes.
-      dateStrong = candidate.date.slice(0, 10) === existing.date.slice(0, 10);
-    }
-  }
+
+  // Sem duas datas válidas não há base segura para cruzar fontes por conteúdo.
+  // A reimportação da mesma NFC-e continua coberta pela correspondência por ID.
+  if (candidateMs === null || existingMs === null) return null;
+
+  const candidateDate = new Date(candidateMs);
+  const existingDate = new Date(existingMs);
+  const sameCalendarDay =
+    candidateDate.getFullYear() === existingDate.getFullYear() &&
+    candidateDate.getMonth() === existingDate.getMonth() &&
+    candidateDate.getDate() === existingDate.getDate();
+
+  // Compras recorrentes em dias diferentes nunca são duplicatas por conteúdo.
+  if (!sameCalendarDay) return null;
+
+  const candidateHasTime = hasTimeComponent(candidate.date);
+  const existingHasTime = hasTimeComponent(existing.date);
+  const bothTimesKnown = candidateHasTime && existingHasTime;
+  const diff = Math.abs(candidateMs - existingMs);
+
+  // Quando os dois horários são conhecidos, exigimos proximidade real.
+  // Isso evita confundir duas compras iguais feitas em momentos diferentes
+  // do mesmo dia. Se faltar algum horário, o resultado será apenas provável
+  // e exigirá confirmação antes de substituir a nota.
+  if (bothTimesKnown && diff > dateWindowMs) return null;
 
   // Evidências adicionais: quantidade de itens e nomes normalizados.
   const candidateNames = new Set(
@@ -232,7 +255,7 @@ export function matchReceiptsByContent(
 
   // Correspondência exata exige também algum item em comum.
   // Estabelecimento + data + total, isoladamente, pode coincidir em compras distintas.
-  if (totalMatches && dateStrong && nameEvidence) return 'exact';
+  if (totalMatches && bothTimesKnown && nameEvidence) return 'exact';
 
   // Total igual nunca é prova única — exigimos evidência adicional.
   if (totalMatches && (nameEvidence || sameItemCount)) return 'probable';
