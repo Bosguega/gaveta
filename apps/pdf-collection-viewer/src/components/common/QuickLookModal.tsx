@@ -1,4 +1,5 @@
-import { useEffect, useCallback, useState } from 'react';
+import { useEffect, useCallback, useMemo, useState } from 'react';
+import { convertFileSrc } from '@tauri-apps/api/core';
 import type { CollectionItem } from '@/types';
 import { ItemThumbnail } from '@/components/common/ItemThumbnail';
 import { generateItemTags, getItemTags } from '@/services/tags';
@@ -24,6 +25,14 @@ interface QuickLookModalProps {
     refreshKey?: number;
 }
 
+function isEditableTarget(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) {
+        return false;
+    }
+    const tag = target.tagName.toLowerCase();
+    return tag === 'input' || tag === 'textarea' || tag === 'select' || target.isContentEditable;
+}
+
 export function QuickLookModal({
     items,
     currentIndex,
@@ -39,6 +48,21 @@ export function QuickLookModal({
     const [tags, setTags] = useState<string[]>([]);
     const [tagsLoading, setTagsLoading] = useState(false);
     const [tagsError, setTagsError] = useState<string | null>(null);
+    const [originalImgError, setOriginalImgError] = useState(false);
+
+    const isImage = item?.file_type === 'image';
+    const originalImageUrl = useMemo(() => {
+        if (!item || item.file_type !== 'image') {
+            return '';
+        }
+        const url = convertFileSrc(item.path);
+        const version = item.modified_at ? `?v=${encodeURIComponent(item.modified_at)}` : '';
+        return `${url}${version}`;
+    }, [item?.id, item?.path, item?.file_type, item?.modified_at]);
+
+    useEffect(() => {
+        setOriginalImgError(false);
+    }, [item?.id, item?.path, item?.modified_at]);
 
     useEffect(() => {
         const itemId = item?.id;
@@ -92,12 +116,16 @@ export function QuickLookModal({
                 e.preventDefault();
                 onClose();
             } else if (e.key === 'ArrowLeft') {
+                if (isEditableTarget(e.target) || e.altKey || e.ctrlKey || e.metaKey) return;
                 e.preventDefault();
                 handlePrev();
             } else if (e.key === 'ArrowRight') {
+                if (isEditableTarget(e.target) || e.altKey || e.ctrlKey || e.metaKey) return;
                 e.preventDefault();
                 handleNext();
-            } else if (e.key === ' ' && !['input', 'textarea'].includes((e.target as HTMLElement)?.tagName?.toLowerCase())) {
+            } else if (e.key === ' ') {
+                const targetTag = (e.target as HTMLElement)?.tagName?.toLowerCase();
+                if (isEditableTarget(e.target) || targetTag === 'button') return;
                 e.preventDefault();
                 onClose();
             }
@@ -169,8 +197,28 @@ export function QuickLookModal({
                     </button>
 
                     {/* Image / Thumbnail */}
-                    <div className="max-w-full max-h-[55vh] aspect-[3/4] flex items-center justify-center rounded-xl overflow-hidden shadow-2xl bg-slate-900 border border-slate-800">
-                        <ItemThumbnail item={item} refreshKey={refreshKey} size="full" fit="contain" />
+                    <div className="flex flex-col items-center justify-center gap-2 max-w-full max-h-full">
+                        <div
+                            className={`max-w-full max-h-[55vh] flex items-center justify-center rounded-xl overflow-hidden shadow-2xl bg-slate-900 border border-slate-800 ${
+                                isImage ? '' : 'aspect-[3/4]'
+                            }`}
+                        >
+                            {isImage && originalImageUrl && !originalImgError ? (
+                                <img
+                                    src={originalImageUrl}
+                                    alt={item.filename}
+                                    className="max-w-full max-h-[55vh] object-contain"
+                                    onError={() => setOriginalImgError(true)}
+                                />
+                            ) : (
+                                <ItemThumbnail item={item} refreshKey={refreshKey} size="full" fit="contain" />
+                            )}
+                        </div>
+                        {isImage && originalImgError && (
+                            <p className="text-xs text-amber-300 bg-amber-950/60 border border-amber-800/60 px-3 py-1 rounded-full">
+                                Não foi possível carregar a imagem original. Exibindo miniatura.
+                            </p>
+                        )}
                     </div>
 
                     {/* Next button */}

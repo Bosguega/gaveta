@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createLatestRequest } from '@/utils/latestRequest';
 import { findItemPage } from '@/utils/pagination';
+import { findQuickLookIndex } from '@/utils/quickLook';
 import { useTagJobStore } from '@/store/useTagJobStore';
 import { ItemCard } from '@/components/ItemCard';
 import { DuplicateAnalysisModal } from '@/components/DuplicateAnalysisModal';
@@ -125,8 +126,8 @@ export function CollectionPage() {
     const [tagsByItem, setTagsByItem] = useState<Record<number, string[]>>({});
     const [tagFilter, setTagFilter] = useState<string>('all');
 
-    // QuickLook State
-    const [quickLookIndex, setQuickLookIndex] = useState<number | null>(null);
+    // QuickLook State (tracked by item ID so removals/filter changes never jump to an unrelated item)
+    const [quickLookItemId, setQuickLookItemId] = useState<number | null>(null);
     const [scrollTargetId, setScrollTargetId] = useState<number | null>(null);
 
     const navigationVersion = useAppStore((state) => state.navigationVersion);
@@ -234,7 +235,7 @@ export function CollectionPage() {
         setIsRegenerating(false);
         setRegenProgress(null);
         setRegenSummary(null);
-        setQuickLookIndex(null);
+        setQuickLookItemId(null);
         setPage(1);
 
         if (isFavoritesView) {
@@ -282,6 +283,11 @@ export function CollectionPage() {
     useEffect(() => {
         setPage(1);
     }, [search, selectedFileType, sizeFilter, stitchFilter, tagFilter, showFavoritesOnly, showErrorsOnly, sort, itemsPerPage]);
+
+    // Close QuickLook when filters change so the user isn't stuck on a stale context
+    useEffect(() => {
+        setQuickLookItemId(null);
+    }, [search, selectedFileType, sizeFilter, stitchFilter, tagFilter, showFavoritesOnly, showErrorsOnly]);
 
     const handleUpdate = async () => {
         if (currentCollectionId === null || isUpdating) return;
@@ -520,30 +526,52 @@ export function CollectionPage() {
         return groups;
     }, [pageItems, viewMode]);
 
+    const quickLookIndex = useMemo(
+        () => findQuickLookIndex(filteredAndSorted, quickLookItemId),
+        [filteredAndSorted, quickLookItemId],
+    );
+
+    // Close QuickLook if the open item is deleted/removed from the loaded collection
+    useEffect(() => {
+        if (quickLookItemId !== null && itemsLoaded && quickLookIndex < 0) {
+            setQuickLookItemId(null);
+        }
+    }, [quickLookItemId, itemsLoaded, quickLookIndex]);
+
     // Spacebar shortcut for Quick Look
     useEffect(() => {
         const handleKeyDown = (e: KeyboardEvent) => {
-            if (e.key === ' ' && quickLookIndex === null) {
-                const targetTag = (e.target as HTMLElement)?.tagName?.toLowerCase();
-                if (['input', 'textarea', 'select'].includes(targetTag)) return;
+            if (e.key === ' ' && quickLookItemId === null) {
+                if (showDuplicates || showTagSettings || showStats) return;
+                const target = e.target as HTMLElement | null;
+                const targetTag = target?.tagName?.toLowerCase();
+                if (
+                    targetTag === 'input' ||
+                    targetTag === 'textarea' ||
+                    targetTag === 'select' ||
+                    targetTag === 'button' ||
+                    target?.isContentEditable
+                ) {
+                    return;
+                }
 
                 e.preventDefault();
                 if (selectedIds.length > 0) {
-                    const foundIndex = pageItems.findIndex((it) => it.id === selectedIds[0]);
-                    if (foundIndex >= 0) {
-                        setQuickLookIndex(foundIndex);
+                    const selected = filteredAndSorted.find((it) => it.id === selectedIds[0]);
+                    if (selected) {
+                        setQuickLookItemId(selected.id);
                         return;
                     }
                 }
                 if (pageItems.length > 0) {
-                    setQuickLookIndex(0);
+                    setQuickLookItemId(pageItems[0].id);
                 }
             }
         };
 
         window.addEventListener('keydown', handleKeyDown);
         return () => window.removeEventListener('keydown', handleKeyDown);
-    }, [quickLookIndex, selectedIds, pageItems]);
+    }, [quickLookItemId, selectedIds, filteredAndSorted, pageItems, showDuplicates, showTagSettings, showStats]);
 
     // Grid density CSS classes
     const gridColsClass =
@@ -878,8 +906,12 @@ export function CollectionPage() {
                 {selectedIds.length > 0 && (
                     <button
                         onClick={() => {
-                            const foundIndex = pageItems.findIndex((it) => it.id === selectedIds[0]);
-                            setQuickLookIndex(foundIndex >= 0 ? foundIndex : 0);
+                            const selected = filteredAndSorted.find((it) => it.id === selectedIds[0]);
+                            if (selected) {
+                                setQuickLookItemId(selected.id);
+                            } else if (pageItems.length > 0) {
+                                setQuickLookItemId(pageItems[0].id);
+                            }
                         }}
                         className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-medium text-slate-700 hover:bg-slate-50 flex items-center gap-1"
                         title="Pré-visualizar item selecionado (Espaço)"
@@ -1004,10 +1036,7 @@ export function CollectionPage() {
                                         refreshKey={thumbEpoch}
                                         onSelect={() => toggleItemSelection(item.id)}
                                         onOpen={() => handleOpenFile(item.path)}
-                                        onQuickLook={() => {
-                                            const idx = pageItems.findIndex((it) => it.id === item.id);
-                                            setQuickLookIndex(idx >= 0 ? idx : 0);
-                                        }}
+                                        onQuickLook={() => setQuickLookItemId(item.id)}
                                         onRevealInFolder={() => handleRevealInFolder(item.path)}
                                         onToggleFavorite={() => handleToggleFavorite(item.id)}
                                         tags={tagsByItem[item.id]}
@@ -1023,7 +1052,7 @@ export function CollectionPage() {
             ) : (
                 /* Flat Grid View */
                 <div className={`grid ${gridColsClass}`}>
-                    {pageItems.map((item, index) => (
+                    {pageItems.map((item) => (
                         <ItemCard
                             key={item.id}
                             item={item}
@@ -1031,7 +1060,7 @@ export function CollectionPage() {
                             refreshKey={thumbEpoch}
                             onSelect={() => toggleItemSelection(item.id)}
                             onOpen={() => handleOpenFile(item.path)}
-                            onQuickLook={() => setQuickLookIndex(index)}
+                            onQuickLook={() => setQuickLookItemId(item.id)}
                             onRevealInFolder={() => handleRevealInFolder(item.path)}
                             onToggleFavorite={() => handleToggleFavorite(item.id)}
                             tags={tagsByItem[item.id]}
@@ -1053,12 +1082,12 @@ export function CollectionPage() {
             />
 
             {/* Quick Look Fullscreen Preview Modal */}
-            {quickLookIndex !== null && pageItems.length > 0 && (
+            {quickLookItemId !== null && quickLookIndex >= 0 && filteredAndSorted.length > 0 && (
                 <QuickLookModal
-                    items={pageItems}
-                    currentIndex={Math.min(quickLookIndex, pageItems.length - 1)}
-                    onClose={() => setQuickLookIndex(null)}
-                    onNavigate={(index) => setQuickLookIndex(index)}
+                    items={filteredAndSorted}
+                    currentIndex={quickLookIndex}
+                    onClose={() => setQuickLookItemId(null)}
+                    onNavigate={(index) => setQuickLookItemId(filteredAndSorted[index]?.id ?? null)}
                     onOpenFile={handleOpenFile}
                     onRevealInFolder={handleRevealInFolder}
                     onToggleFavorite={handleToggleFavorite}
