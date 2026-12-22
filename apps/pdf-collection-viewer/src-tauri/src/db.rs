@@ -195,6 +195,8 @@ pub fn init_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
         "
         PRAGMA foreign_keys = ON;
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
 
         CREATE TABLE IF NOT EXISTS collections (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -673,6 +675,16 @@ pub fn get_collection(conn: &Connection, id: i64) -> Result<Option<CollectionDet
     Ok(Some(collection))
 }
 
+fn ensure_unique_paths(paths: &[String]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::with_capacity(paths.len());
+    for path in paths {
+        if !seen.insert(path.as_str()) {
+            return Err(format!("Caminho duplicado na coleção: {path}"));
+        }
+    }
+    Ok(())
+}
+
 pub fn create_collection(
     conn: &Connection,
     name: &str,
@@ -681,25 +693,34 @@ pub fn create_collection(
     paths: &[String],
     include_subfolders: bool,
 ) -> Result<Collection, String> {
+    ensure_unique_paths(paths)?;
+
     let now = Utc::now().to_rfc3339();
     let include = if include_subfolders { 1 } else { 0 };
 
-    conn.execute(
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("Falha ao iniciar transação: {e}"))?;
+
+    tx.execute(
         "INSERT INTO collections (name, icon, icon_path, include_subfolders, is_pinned, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
         params![name, icon, icon_path, include, now, now],
     )
     .map_err(|e| format!("Falha ao criar coleção: {e}"))?;
 
-    let id = conn.last_insert_rowid();
+    let id = tx.last_insert_rowid();
 
     for path in paths {
-        conn.execute(
+        tx.execute(
             "INSERT INTO collection_paths (collection_id, path) VALUES (?1, ?2)",
             params![id, path],
         )
         .map_err(|e| format!("Falha ao salvar path: {e}"))?;
     }
+
+    tx.commit()
+        .map_err(|e| format!("Falha ao confirmar transação: {e}"))?;
 
     Ok(Collection {
         id,
@@ -812,7 +833,6 @@ pub fn search_all_items(
 }
 
 pub fn update_collection(
-
     conn: &Connection,
     id: i64,
     name: &str,
@@ -821,29 +841,38 @@ pub fn update_collection(
     paths: &[String],
     include_subfolders: bool,
 ) -> Result<(), String> {
+    ensure_unique_paths(paths)?;
+
     let now = Utc::now().to_rfc3339();
     let include = if include_subfolders { 1 } else { 0 };
 
-    conn.execute(
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("Falha ao iniciar transação: {e}"))?;
+
+    tx.execute(
         "UPDATE collections SET name = ?1, icon = ?2, icon_path = ?3, include_subfolders = ?4, updated_at = ?5 WHERE id = ?6",
         params![name, icon, icon_path, include, now, id],
     )
     .map_err(|e| format!("Falha ao atualizar coleção: {e}"))?;
 
     // Replace paths
-    conn.execute(
+    tx.execute(
         "DELETE FROM collection_paths WHERE collection_id = ?1",
         params![id],
     )
     .map_err(|e| format!("Falha ao limpar paths: {e}"))?;
 
     for path in paths {
-        conn.execute(
+        tx.execute(
             "INSERT INTO collection_paths (collection_id, path) VALUES (?1, ?2)",
             params![id, path],
         )
         .map_err(|e| format!("Falha ao salvar path: {e}"))?;
     }
+
+    tx.commit()
+        .map_err(|e| format!("Falha ao confirmar transação: {e}"))?;
 
     Ok(())
 }
@@ -1569,38 +1598,64 @@ pub fn replace_ai_tags(conn: &Connection, file_id: i64, tags: &[String]) -> Resu
 }
 
 /// Returns the tags of the given items (empty vec entries when the item has none).
+/// Queries in chunks to stay well below SQLite's variable limit and groups
+/// results in O(N + R) using an index map.
 pub fn get_item_tags(conn: &Connection, file_ids: &[i64]) -> Result<Vec<ItemTags>, String> {
     let mut result: Vec<ItemTags> = file_ids
         .iter()
-        .map(|id| ItemTags { item_id: *id, tags: Vec::new() })
+        .map(|id| ItemTags {
+            item_id: *id,
+            tags: Vec::new(),
+        })
         .collect();
     if file_ids.is_empty() {
         return Ok(result);
     }
 
-    let placeholders = file_ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
-    let sql = format!(
-        "SELECT ft.file_id, t.name FROM file_tags ft
-         JOIN tags t ON t.id = ft.tag_id
-         WHERE ft.file_id IN ({placeholders})
-         ORDER BY t.name"
-    );
-    let mut stmt = conn
-        .prepare(&sql)
-        .map_err(|e| format!("Falha ao preparar consulta de tags: {e}"))?;
-    let bind: Vec<&dyn rusqlite::ToSql> = file_ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-    let rows = stmt
-        .query_map(bind.as_slice(), |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })
-        .map_err(|e| format!("Falha ao consultar tags: {e}"))?;
+    let mut indices_by_id: std::collections::HashMap<i64, Vec<usize>> =
+        std::collections::HashMap::with_capacity(file_ids.len());
+    let mut unique_ids: Vec<i64> = Vec::with_capacity(file_ids.len());
+    for (idx, &id) in file_ids.iter().enumerate() {
+        if !indices_by_id.contains_key(&id) {
+            unique_ids.push(id);
+        }
+        indices_by_id.entry(id).or_default().push(idx);
+    }
 
-    for row in rows {
-        let (item_id, name) = row.map_err(|e| format!("Falha ao ler tag: {e}"))?;
-        if let Some(entry) = result.iter_mut().find(|e| e.item_id == item_id) {
-            entry.tags.push(name);
+    for chunk in unique_ids.chunks(500) {
+        let placeholders = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let sql = format!(
+            "SELECT ft.file_id, t.name FROM file_tags ft
+             JOIN tags t ON t.id = ft.tag_id
+             WHERE ft.file_id IN ({placeholders})
+             ORDER BY t.name"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("Falha ao preparar consulta de tags: {e}"))?;
+        let bind: Vec<&dyn rusqlite::ToSql> =
+            chunk.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
+        let rows = stmt
+            .query_map(bind.as_slice(), |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("Falha ao consultar tags: {e}"))?;
+
+        for row in rows {
+            let (item_id, name) = row.map_err(|e| format!("Falha ao ler tag: {e}"))?;
+            if let Some(indices) = indices_by_id.get(&item_id) {
+                for (pos, &idx) in indices.iter().enumerate() {
+                    if pos + 1 == indices.len() {
+                        result[idx].tags.push(name);
+                        break;
+                    } else {
+                        result[idx].tags.push(name.clone());
+                    }
+                }
+            }
         }
     }
+
     Ok(result)
 }
 
@@ -1885,5 +1940,201 @@ mod tests {
         assert_eq!(index[0].size, 99);
         assert_eq!(index[0].modified_at, "99");
         assert_eq!(index[0].thumbnail_status, "pending");
+    }
+
+    #[test]
+    fn create_collection_with_multiple_paths_persists_all_paths() {
+        let conn = test_conn();
+        let paths = vec!["/pasta/a".to_string(), "/pasta/b".to_string()];
+        let created = create_collection(&conn, "Bordados", "🧵", None, &paths, true).unwrap();
+
+        let detail = get_collection(&conn, created.id).unwrap().unwrap();
+        assert_eq!(detail.name, "Bordados");
+        assert_eq!(detail.icon, "🧵");
+        assert!(detail.include_subfolders);
+        assert_eq!(detail.paths, paths);
+    }
+
+    #[test]
+    fn update_collection_updates_metadata_and_paths() {
+        let conn = test_conn();
+        let initial_paths = vec!["/pasta/a".to_string(), "/pasta/b".to_string()];
+        let created = create_collection(&conn, "Inicial", "📚", None, &initial_paths, true).unwrap();
+
+        let next_paths = vec!["/pasta/c".to_string(), "/pasta/d".to_string()];
+        update_collection(&conn, created.id, "Atualizada", "🎨", None, &next_paths, false).unwrap();
+
+        let detail = get_collection(&conn, created.id).unwrap().unwrap();
+        assert_eq!(detail.name, "Atualizada");
+        assert_eq!(detail.icon, "🎨");
+        assert!(!detail.include_subfolders);
+        assert_eq!(detail.paths, next_paths);
+    }
+
+    #[test]
+    fn duplicate_paths_are_rejected_without_partial_create() {
+        let conn = test_conn();
+        let dup_paths = vec!["/pasta/a".to_string(), "/pasta/a".to_string()];
+
+        let err = create_collection(&conn, "Duplicada", "📚", None, &dup_paths, true).unwrap_err();
+        assert!(err.contains("duplicado"));
+        assert!(list_collections(&conn).unwrap().is_empty());
+    }
+
+    #[test]
+    fn update_collection_preserves_previous_data_when_duplicate_path_fails() {
+        let conn = test_conn();
+        let original_paths = vec!["/pasta/orig1".to_string(), "/pasta/orig2".to_string()];
+        let created = create_collection(&conn, "Original", "📚", None, &original_paths, true).unwrap();
+
+        let bad_paths = vec!["/pasta/novo".to_string(), "/pasta/novo".to_string()];
+        let err = update_collection(&conn, created.id, "Alterada", "🔥", None, &bad_paths, false).unwrap_err();
+        assert!(err.contains("duplicado"));
+
+        let detail = get_collection(&conn, created.id).unwrap().unwrap();
+        assert_eq!(detail.name, "Original");
+        assert_eq!(detail.icon, "📚");
+        assert!(detail.include_subfolders);
+        assert_eq!(detail.paths, original_paths);
+    }
+
+    #[test]
+    fn update_collection_rolls_back_completely_on_insert_failure() {
+        let conn = test_conn();
+        let original_paths = vec!["/pasta/orig1".to_string(), "/pasta/orig2".to_string()];
+        let created = create_collection(&conn, "Original", "📚", None, &original_paths, true).unwrap();
+
+        // Force a failure during INSERT INTO collection_paths (after UPDATE + DELETE already ran)
+        conn.execute_batch(
+            "CREATE TRIGGER fail_on_second_path
+             BEFORE INSERT ON collection_paths
+             WHEN NEW.path = '/pasta/fail'
+             BEGIN
+                 SELECT RAISE(ABORT, 'falha simulada');
+             END;",
+        )
+        .unwrap();
+
+        let next_paths = vec!["/pasta/ok".to_string(), "/pasta/fail".to_string()];
+        let err = update_collection(&conn, created.id, "Alterada", "🔥", None, &next_paths, false).unwrap_err();
+        assert!(err.contains("falha simulada"));
+
+        let detail = get_collection(&conn, created.id).unwrap().unwrap();
+        assert_eq!(detail.name, "Original");
+        assert_eq!(detail.icon, "📚");
+        assert!(detail.include_subfolders);
+        assert_eq!(detail.paths, original_paths);
+    }
+
+    #[test]
+    fn get_item_tags_handles_empty_input() {
+        let conn = test_conn();
+        assert!(get_item_tags(&conn, &[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn get_item_tags_handles_small_collection_with_and_without_tags() {
+        let conn = test_conn();
+        let collection = seed_collection(&conn, "tags-small");
+        let a = insert_item(&conn, collection, "/a.pdf", "a.pdf", 1, "1", "pdf").unwrap();
+        let b = insert_item(&conn, collection, "/b.pdf", "b.pdf", 1, "1", "pdf").unwrap();
+
+        replace_ai_tags(
+            &conn,
+            a,
+            &["zebra".to_string(), "amigurumi".to_string(), "crochet".to_string()],
+        )
+        .unwrap();
+
+        let rows = get_item_tags(&conn, &[b, a, b]).unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].item_id, b);
+        assert!(rows[0].tags.is_empty());
+        assert_eq!(rows[1].item_id, a);
+        assert_eq!(rows[1].tags, vec!["amigurumi", "crochet", "zebra"]);
+        assert_eq!(rows[2].item_id, b);
+        assert!(rows[2].tags.is_empty());
+    }
+
+    #[test]
+    fn get_item_tags_supports_more_than_1000_ids_across_chunks() {
+        let conn = test_conn();
+        let collection = seed_collection(&conn, "tags-large");
+        let ids: Vec<i64> = (0..1250)
+            .map(|i| {
+                insert_item(&conn, collection, &format!("/t{i}.pdf"), "t.pdf", 1, "1", "pdf")
+                    .unwrap()
+            })
+            .collect();
+
+        replace_ai_tags(&conn, ids[0], &["first".to_string()]).unwrap();
+        replace_ai_tags(&conn, ids[600], &["mid-b".to_string(), "mid-a".to_string()]).unwrap();
+        replace_ai_tags(&conn, ids[1249], &["last".to_string()]).unwrap();
+
+        let rows = get_item_tags(&conn, &ids).unwrap();
+        assert_eq!(rows.len(), 1250);
+        assert_eq!(rows[0].tags, vec!["first"]);
+        assert!(rows[1].tags.is_empty());
+        assert_eq!(rows[600].tags, vec!["mid-a", "mid-b"]);
+        assert_eq!(rows[1249].tags, vec!["last"]);
+    }
+
+    #[test]
+    fn file_backed_db_activates_wal_and_normal_synchronous() {
+        let dir = std::env::temp_dir().join(format!("pcv_wal_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test_wal.sqlite");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            init_schema(&conn).unwrap();
+
+            let journal_mode: String = conn
+                .query_row("PRAGMA journal_mode;", [], |row| row.get(0))
+                .unwrap();
+            let synchronous: i64 = conn
+                .query_row("PRAGMA synchronous;", [], |row| row.get(0))
+                .unwrap();
+
+            assert_eq!(journal_mode.to_lowercase(), "wal");
+            assert_eq!(synchronous, 1);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn batched_transactions_insert_5000_items_under_wal() {
+        let dir = std::env::temp_dir().join(format!("pcv_batch_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let db_path = dir.join("test_batch.sqlite");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            init_schema(&conn).unwrap();
+            let collection = seed_collection(&conn, "5k");
+
+            for batch_start in (0..5000).step_by(250) {
+                let tx = conn.unchecked_transaction().unwrap();
+                for i in batch_start..(batch_start + 250) {
+                    insert_item(
+                        &tx,
+                        collection,
+                        &format!("/col/item_{i}.pdf"),
+                        &format!("item_{i}.pdf"),
+                        1024,
+                        "1700000000",
+                        "pdf",
+                    )
+                    .unwrap();
+                }
+                tx.commit().unwrap();
+            }
+
+            let items = list_items(&conn, collection).unwrap();
+            assert_eq!(items.len(), 5000);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

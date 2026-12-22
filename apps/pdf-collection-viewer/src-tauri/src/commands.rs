@@ -139,15 +139,102 @@ pub fn list_items(state: State<DbState>, collection_id: i64) -> Result<Vec<db::C
 
 // Scan / Update
 
+const SCAN_DB_BATCH_SIZE: usize = 250;
+const THUMBNAIL_DB_BATCH_SIZE: usize = 50;
+
+enum ScanWriteOp<'a> {
+    InsertNew {
+        item: &'a scanner::ScannedItem,
+        preexisting_thumb_key: Option<String>,
+    },
+    UpdateModified {
+        existing_id: i64,
+        item: &'a scanner::ScannedItem,
+    },
+}
+
+enum ThumbnailDbUpdate {
+    Success {
+        item_id: i64,
+        page_count: Option<i64>,
+        thumbnail_key: String,
+        embroidery_stats: Option<crate::embroidery::EmbroideryStats>,
+    },
+    Error {
+        item_id: i64,
+    },
+}
+
+fn flush_thumbnail_updates(
+    conn: &rusqlite::Connection,
+    updates: &mut Vec<ThumbnailDbUpdate>,
+) -> Result<(), String> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let tx = conn
+        .unchecked_transaction()
+        .map_err(|e| format!("Falha ao iniciar transação de miniaturas: {e}"))?;
+    for update in updates.drain(..) {
+        match update {
+            ThumbnailDbUpdate::Success {
+                item_id,
+                page_count,
+                thumbnail_key,
+                embroidery_stats,
+            } => {
+                db::set_item_thumbnail(
+                    &tx,
+                    item_id,
+                    page_count,
+                    Some(&thumbnail_key),
+                    ThumbnailStatus::Ready,
+                )?;
+                if let Some(stats) = embroidery_stats {
+                    db::set_item_embroidery_stats(
+                        &tx,
+                        item_id,
+                        stats.stitch_count,
+                        stats.color_count,
+                        stats.color_changes,
+                        stats.width_mm,
+                        stats.height_mm,
+                    )?;
+                }
+            }
+            ThumbnailDbUpdate::Error { item_id } => {
+                db::set_item_thumbnail(&tx, item_id, None, None, ThumbnailStatus::Error)?;
+            }
+        }
+    }
+    tx.commit()
+        .map_err(|e| format!("Falha ao confirmar transação de miniaturas: {e}"))?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn update_collection_scan(
     app: AppHandle,
-    state: State<'_, DbState>,
     cancels: State<'_, ScanCancels>,
     collection_id: i64,
 ) -> Result<UpdateResult, String> {
-    cancels.mark_active(collection_id);
-    let _guard = ScanClearGuard::new(&cancels, collection_id);
+    if !cancels.try_mark_active(collection_id) {
+        return Err("Já existe uma atualização em andamento para esta coleção.".to_string());
+    }
+    let _guard = OwnedScanClearGuard {
+        app: app.clone(),
+        collection_id,
+    };
+
+    let worker_app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || run_collection_scan(&worker_app, collection_id))
+        .await
+        .map_err(|e| format!("Falha ao executar atualização da coleção: {e}"))?
+}
+
+fn run_collection_scan(app: &AppHandle, collection_id: i64) -> Result<UpdateResult, String> {
+    let state = app.state::<DbState>();
+    let cancels = app.state::<ScanCancels>();
 
     // 1. Read collection configuration under a short lock.
     let collection = {
@@ -156,13 +243,16 @@ pub async fn update_collection_scan(
             .ok_or_else(|| "Coleção não encontrada".to_string())?
     };
 
-    let cache = db::cache_dir(&app)?;
+    let cache = db::cache_dir(app)?;
     let resource_dir = app
         .path()
         .resource_dir()
         .map_err(|e| format!("Não foi possível localizar os recursos do aplicativo: {e}"))?;
 
-    let supported: Vec<String> = FileType::enabled_extensions().iter().map(|s| s.to_string()).collect();
+    let supported: Vec<String> = FileType::enabled_extensions()
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
 
     let mut result = UpdateResult {
         found: 0,
@@ -185,7 +275,8 @@ pub async fn update_collection_scan(
             break;
         }
 
-        let (items, unavailable, errored) = scanner::scan_items(path, collection.include_subfolders, &supported);
+        let (items, unavailable, errored) =
+            scanner::scan_items(path, collection.include_subfolders, &supported);
         if unavailable {
             result.unavailable_paths.push(path.clone());
         }
@@ -195,9 +286,7 @@ pub async fn update_collection_scan(
             }
         }
 
-        for item in items {
-            all_items.push(item);
-        }
+        all_items.extend(items);
     }
 
     result.found = all_items.len();
@@ -221,33 +310,20 @@ pub async fn update_collection_scan(
     protected_paths.extend(result.errored_paths.iter().cloned());
     let reconciliation = scan::reconcile(&all_items, &indexed, &protected_paths);
 
-    // 4. Apply the changes. The lock is acquired only for the individual write
-    //    operations, never across the whole loop, so other commands (list,
-    //    favorite, …) can interleave while scanning.
+    // 4. Classify filesystem work outside the DB lock, then persist DB writes
+    //    in bounded transactions (batches of 250) so UI reads can interleave.
     let by_path: HashMap<&str, &db::IndexedItem> = indexed
         .iter()
         .map(|entry| (entry.path.as_str(), entry))
         .collect();
 
-    let mut thumbnails_to_generate: Vec<(i64, String, String)> = Vec::new(); // (item_id, path, file_type)
+    let mut thumbnails_to_generate: Vec<(i64, String, String)> = Vec::new();
+    let mut write_ops: Vec<ScanWriteOp<'_>> = Vec::new();
     let mut seen: HashSet<&str> = HashSet::with_capacity(all_items.len());
 
-    for (index, (item, change)) in all_items.iter().zip(&reconciliation.changes).enumerate() {
+    for (item, change) in all_items.iter().zip(&reconciliation.changes) {
         if cancels.is_cancelled(collection_id) {
             break;
-        }
-
-        // Coarse progress for the write phase (the expensive per-file work
-        // already happened during discovery).
-        if index % 500 == 0 {
-            let _ = app.emit(
-                "update-progress",
-                db::ScanProgress {
-                    stage: "Analisando arquivos".to_string(),
-                    current: index,
-                    total: all_items.len(),
-                },
-            );
         }
 
         // Repeats of the same path were classified as Unchanged by the
@@ -258,58 +334,129 @@ pub async fn update_collection_scan(
 
         match change {
             scan::ChangeKind::New => {
-                let id = {
-                    let conn = state.0.lock().map_err(|e| e.to_string())?;
-                    db::insert_item(
-                        &conn,
-                        collection_id,
-                        &item.path,
-                        &item.filename,
-                        item.size,
-                        &item.modified_at,
-                        &item.file_type,
-                    )?
-                };
-                result.added += 1;
-
-                // A fresh database row does not mean a missing thumbnail: the
-                // cache key is a stable hash of the path, so a preexisting
-                // .webp (e.g. after a database reset) is adopted as-is instead
-                // of re-rendered. page_count and embroidery stats are unknown
-                // in this case and stay empty until a regen.
                 let key = thumbnails::thumbnail_key(&item.path);
-                if thumbnails::thumbnail_exists(&cache, &key) {
-                    let conn = state.0.lock().map_err(|e| e.to_string())?;
-                    db::set_item_thumbnail(&conn, id, None, Some(&key), ThumbnailStatus::Ready)?;
+                let preexisting_thumb_key = if thumbnails::thumbnail_exists(&cache, &key) {
+                    Some(key)
                 } else {
-                    thumbnails_to_generate.push((id, item.path.clone(), item.file_type.clone()));
-                }
+                    None
+                };
+                write_ops.push(ScanWriteOp::InsertNew {
+                    item,
+                    preexisting_thumb_key,
+                });
             }
             scan::ChangeKind::Modified => {
                 let existing = by_path[item.path.as_str()];
-                {
-                    let conn = state.0.lock().map_err(|e| e.to_string())?;
-                    db::update_item_metadata(&conn, existing.id, item.size, &item.modified_at)?;
-                }
-                result.updated += 1;
-                thumbnails_to_generate.push((existing.id, item.path.clone(), item.file_type.clone()));
+                write_ops.push(ScanWriteOp::UpdateModified {
+                    existing_id: existing.id,
+                    item,
+                });
             }
             scan::ChangeKind::Unchanged => {
                 result.unchanged += 1;
                 let existing = by_path[item.path.as_str()];
                 if !ThumbnailStatus::from_str(&existing.thumbnail_status).is_ready() {
-                    // Metadata unchanged but thumbnail missing/errored -> try again
-                    thumbnails_to_generate.push((existing.id, item.path.clone(), item.file_type.clone()));
+                    thumbnails_to_generate.push((
+                        existing.id,
+                        item.path.clone(),
+                        item.file_type.clone(),
+                    ));
                 } else if let Some(key) = existing.thumbnail_key.as_deref() {
-                    // The status is "ready" but the cached .webp may have been
-                    // removed (cache cleared). Revalidate its existence and
-                    // regenerate when missing instead of trusting the stale status.
                     if !thumbnails::thumbnail_exists(&cache, key) {
-                        thumbnails_to_generate.push((existing.id, item.path.clone(), item.file_type.clone()));
+                        thumbnails_to_generate.push((
+                            existing.id,
+                            item.path.clone(),
+                            item.file_type.clone(),
+                        ));
                     }
                 }
             }
         }
+    }
+
+    let total_writes = write_ops.len();
+    for (batch_idx, batch) in write_ops.chunks(SCAN_DB_BATCH_SIZE).enumerate() {
+        if cancels.is_cancelled(collection_id) {
+            break;
+        }
+
+        let processed = (batch_idx * SCAN_DB_BATCH_SIZE).min(total_writes);
+        let _ = app.emit(
+            "update-progress",
+            db::ScanProgress {
+                stage: "Analisando arquivos".to_string(),
+                current: processed,
+                total: total_writes,
+            },
+        );
+
+        let mut batch_new_thumbs: Vec<(i64, String, String)> = Vec::new();
+        let mut batch_added = 0usize;
+        let mut batch_updated = 0usize;
+
+        {
+            let conn = state.0.lock().map_err(|e| e.to_string())?;
+            let tx = conn
+                .unchecked_transaction()
+                .map_err(|e| format!("Falha ao iniciar transação de scan: {e}"))?;
+
+            for op in batch {
+                match op {
+                    ScanWriteOp::InsertNew {
+                        item,
+                        preexisting_thumb_key,
+                    } => {
+                        let id = db::insert_item(
+                            &tx,
+                            collection_id,
+                            &item.path,
+                            &item.filename,
+                            item.size,
+                            &item.modified_at,
+                            &item.file_type,
+                        )?;
+                        batch_added += 1;
+
+                        if let Some(key) = preexisting_thumb_key {
+                            db::set_item_thumbnail(
+                                &tx,
+                                id,
+                                None,
+                                Some(key),
+                                ThumbnailStatus::Ready,
+                            )?;
+                        } else {
+                            batch_new_thumbs.push((
+                                id,
+                                item.path.clone(),
+                                item.file_type.clone(),
+                            ));
+                        }
+                    }
+                    ScanWriteOp::UpdateModified { existing_id, item } => {
+                        db::update_item_metadata(
+                            &tx,
+                            *existing_id,
+                            item.size,
+                            &item.modified_at,
+                        )?;
+                        batch_updated += 1;
+                        batch_new_thumbs.push((
+                            *existing_id,
+                            item.path.clone(),
+                            item.file_type.clone(),
+                        ));
+                    }
+                }
+            }
+
+            tx.commit()
+                .map_err(|e| format!("Falha ao confirmar lote do scan: {e}"))?;
+        }
+
+        result.added += batch_added;
+        result.updated += batch_updated;
+        thumbnails_to_generate.extend(batch_new_thumbs);
     }
 
     // 5. Remove items that no longer exist. The reconciliation already kept
@@ -322,8 +469,13 @@ pub async fn update_collection_scan(
         };
     }
 
-    // 5. Generate thumbnails for new/changed items (no DB lock during rendering).
+    // 6. Generate thumbnails for new/changed items (no DB lock during rendering).
+    //    Reuse a single Pdfium instance on this blocking thread for the batch.
+    let pdfium = crate::pdfium_loader::load_pdfium(&resource_dir).ok();
     let total = thumbnails_to_generate.len();
+    let mut pending_thumb_updates: Vec<ThumbnailDbUpdate> =
+        Vec::with_capacity(THUMBNAIL_DB_BATCH_SIZE);
+
     for (index, (item_id, item_path, file_type)) in thumbnails_to_generate.iter().enumerate() {
         if cancels.is_cancelled(collection_id) {
             break;
@@ -338,44 +490,47 @@ pub async fn update_collection_scan(
             },
         );
 
-        match thumbnails::render_thumbnail(item_path, file_type, &cache, &resource_dir) {
+        match thumbnails::render_thumbnail_with_pdfium(
+            item_path,
+            file_type,
+            &cache,
+            &resource_dir,
+            pdfium.as_ref(),
+        ) {
             Ok(output) => {
-                {
-                    let conn = state.0.lock().map_err(|e| e.to_string())?;
-                    db::set_item_thumbnail(&conn, *item_id, output.page_count, Some(&output.thumbnail_key), ThumbnailStatus::Ready)?;
-                }
-                if let Some(stats) = output.embroidery_stats {
-                    let conn = state.0.lock().map_err(|e| e.to_string())?;
-                    db::set_item_embroidery_stats(
-                        &conn,
-                        *item_id,
-                        stats.stitch_count,
-                        stats.color_count,
-                        stats.color_changes,
-                        stats.width_mm,
-                        stats.height_mm,
-                    )?;
-                }
+                pending_thumb_updates.push(ThumbnailDbUpdate::Success {
+                    item_id: *item_id,
+                    page_count: output.page_count,
+                    thumbnail_key: output.thumbnail_key,
+                    embroidery_stats: output.embroidery_stats,
+                });
                 result.thumbnails_generated += 1;
             }
             Err(e) => {
                 eprintln!("[thumbnail] Erro ao gerar miniatura para {}: {}", item_path, e);
                 result.thumbnail_failed_paths.push(item_path.clone());
-                {
-                    let conn = state.0.lock().map_err(|e| e.to_string())?;
-                    db::set_item_thumbnail(&conn, *item_id, None, None, ThumbnailStatus::Error)?;
-                }
+                pending_thumb_updates.push(ThumbnailDbUpdate::Error { item_id: *item_id });
             }
+        }
+
+        if pending_thumb_updates.len() >= THUMBNAIL_DB_BATCH_SIZE {
+            let conn = state.0.lock().map_err(|e| e.to_string())?;
+            flush_thumbnail_updates(&conn, &mut pending_thumb_updates)?;
         }
     }
 
-    // 6. Update collection timestamp (short lock).
+    if !pending_thumb_updates.is_empty() {
+        let conn = state.0.lock().map_err(|e| e.to_string())?;
+        flush_thumbnail_updates(&conn, &mut pending_thumb_updates)?;
+    }
+
+    // 7. Update collection timestamp (short lock).
     {
         let conn = state.0.lock().map_err(|e| e.to_string())?;
         db::update_collection_timestamp(&conn, collection_id)?;
     }
 
-    // 7. Cleanup orphan thumbnail cache files.
+    // 8. Cleanup orphan thumbnail cache files.
     if !cancels.is_cancelled(collection_id) {
         let known_keys = {
             let conn = state.0.lock().map_err(|e| e.to_string())?;
@@ -396,7 +551,11 @@ pub async fn update_collection_scan(
     let _ = app.emit(
         "update-progress",
         db::ScanProgress {
-            stage: if result.cancelled { "Cancelado".to_string() } else { "Concluído".to_string() },
+            stage: if result.cancelled {
+                "Cancelado".to_string()
+            } else {
+                "Concluído".to_string()
+            },
             current: total,
             total,
         },
@@ -420,20 +579,16 @@ pub fn cancel_scan(cancels: State<'_, ScanCancels>, collection_id: Option<i64>) 
     }
 }
 
-struct ScanClearGuard<'a> {
-    cancels: &'a ScanCancels,
+struct OwnedScanClearGuard {
+    app: AppHandle,
     collection_id: i64,
 }
 
-impl<'a> ScanClearGuard<'a> {
-    fn new(cancels: &'a ScanCancels, collection_id: i64) -> Self {
-        Self { cancels, collection_id }
-    }
-}
-
-impl<'a> Drop for ScanClearGuard<'a> {
+impl Drop for OwnedScanClearGuard {
     fn drop(&mut self) {
-        self.cancels.clear(self.collection_id);
+        if let Some(cancels) = self.app.try_state::<ScanCancels>() {
+            cancels.clear(self.collection_id);
+        }
     }
 }
 
@@ -452,7 +607,7 @@ pub fn open_file(app: AppHandle, path: String) -> Result<(), String> {
 // Folder picker
 
 #[tauri::command]
-pub fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
+pub async fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
     use std::sync::mpsc::channel;
 
     let (tx, rx) = channel();
@@ -465,7 +620,11 @@ pub fn pick_folder(app: AppHandle) -> Result<Option<String>, String> {
             let _ = tx.send(path);
         });
 
-    match rx.recv() {
+    let picked = tauri::async_runtime::spawn_blocking(move || rx.recv())
+        .await
+        .map_err(|e| format!("Falha ao aguardar seleção de pasta: {e}"))?;
+
+    match picked {
         Ok(Some(path)) => Ok(path.into_path().ok().map(|p| p.display().to_string())),
         Ok(None) => Ok(None),
         Err(e) => Err(format!("Falha ao obter pasta: {e}")),
@@ -561,109 +720,113 @@ fn sha256_file(path: &str) -> Result<String, String> {
 #[tauri::command]
 pub async fn analyze_duplicates(
     app: AppHandle,
-    state: State<'_, DbState>,
     collection_ids: Option<Vec<i64>>,
 ) -> Result<DuplicateAnalysis, String> {
-    // Acquire the lock only to read the items; hashing happens without it.
-    let items = {
-        let conn = state.0.lock().map_err(|e| e.to_string())?;
-        db::list_items_filtered(&conn, collection_ids.as_deref(), false)?
-    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<DbState>();
+        // Acquire the lock only to read the items; hashing happens without it.
+        let items = {
+            let conn = state.0.lock().map_err(|e| e.to_string())?;
+            db::list_items_filtered(&conn, collection_ids.as_deref(), false)?
+        };
 
-    let total = items.len();
-    let mut groups: Vec<DuplicateGroup> = Vec::new();
-    let mut unreadable_count = 0usize;
+        let total = items.len();
+        let mut groups: Vec<DuplicateGroup> = Vec::new();
+        let mut unreadable_count = 0usize;
 
-    // Pass 1 — bucket by file size. Two identical files necessarily have the
-    // same byte length, so any file whose size occurs only once cannot be a
-    // duplicate and never needs a full content hash. This turns a large
-    // collection of mostly-unique files into a tiny hashing workload.
-    let mut size_counts: HashMap<i64, usize> = HashMap::new();
-    for item in &items {
-        *size_counts.entry(item.size).or_insert(0) += 1;
-    }
+        // Pass 1 — bucket by file size. Two identical files necessarily have the
+        // same byte length, so any file whose size occurs only once cannot be a
+        // duplicate and never needs a full content hash. This turns a large
+        // collection of mostly-unique files into a tiny hashing workload.
+        let mut size_counts: HashMap<i64, usize> = HashMap::new();
+        for item in &items {
+            *size_counts.entry(item.size).or_insert(0) += 1;
+        }
 
-    // Maps (size, content hash) -> index in `groups` for O(1) lookups while
-    // grouping, instead of a linear search over every group per item.
-    let mut group_index: HashMap<(i64, String), usize> = HashMap::new();
+        // Maps (size, content hash) -> index in `groups` for O(1) lookups while
+        // grouping, instead of a linear search over every group per item.
+        let mut group_index: HashMap<(i64, String), usize> = HashMap::new();
 
-    for (index, item) in items.iter().enumerate() {
+        for (index, item) in items.iter().enumerate() {
+            let _ = app.emit(
+                "analyze-progress",
+                db::ScanProgress {
+                    stage: "Calculando hashes".to_string(),
+                    current: index + 1,
+                    total,
+                },
+            );
+
+            // Skip files that share their byte size with no other file.
+            if size_counts.get(&item.size).copied().unwrap_or(0) < 2 {
+                continue;
+            }
+
+            let hash = match sha256_file(&item.path) {
+                Ok(h) => h,
+                Err(e) => {
+                    eprintln!("[duplicates] Erro ao calcular hash de {}: {}", item.path, e);
+                    unreadable_count += 1;
+                    continue;
+                }
+            };
+
+            let dup_item = DuplicateItem {
+                item_id: item.id,
+                path: item.path.clone(),
+                filename: item.filename.clone(),
+                size: item.size,
+                modified_at: item.modified_at.clone(),
+                page_count: item.page_count,
+                file_type: item.file_type.clone(),
+                thumbnail_key: item.thumbnail_key.clone(),
+                thumbnail_status: item.thumbnail_status.clone(),
+                hash: hash.clone(),
+            };
+
+            match group_index.get(&(item.size, hash.clone())) {
+                Some(&group_id) => groups[group_id].items.push(dup_item),
+                None => {
+                    let group_id = groups.len();
+                    groups.push(DuplicateGroup {
+                        hash,
+                        size: item.size,
+                        items: vec![dup_item],
+                    });
+                    group_index.insert((item.size, groups[group_id].hash.clone()), group_id);
+                }
+            }
+        }
+
+        // Keep only groups with 2+ items
+        groups.retain(|g| g.items.len() >= 2);
+
+        // Sort items within each group: shortest path first, then alphabetical
+        for group in &mut groups {
+            group
+                .items
+                .sort_by(|a, b| a.path.len().cmp(&b.path.len()).then_with(|| a.path.cmp(&b.path)));
+        }
+
+        // Sort groups by size descending (largest duplicates first)
+        groups.sort_by(|a, b| b.size.cmp(&a.size));
+
         let _ = app.emit(
             "analyze-progress",
             db::ScanProgress {
-                stage: "Calculando hashes".to_string(),
-                current: index + 1,
+                stage: "Concluído".to_string(),
+                current: total,
                 total,
             },
         );
 
-        // Skip files that share their byte size with no other file.
-        if size_counts.get(&item.size).copied().unwrap_or(0) < 2 {
-            continue;
-        }
-
-        let hash = match sha256_file(&item.path) {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("[duplicates] Erro ao calcular hash de {}: {}", item.path, e);
-                unreadable_count += 1;
-                continue;
-            }
-        };
-
-        let dup_item = DuplicateItem {
-            item_id: item.id,
-            path: item.path.clone(),
-            filename: item.filename.clone(),
-            size: item.size,
-            modified_at: item.modified_at.clone(),
-            page_count: item.page_count,
-            file_type: item.file_type.clone(),
-            thumbnail_key: item.thumbnail_key.clone(),
-            thumbnail_status: item.thumbnail_status.clone(),
-            hash: hash.clone(),
-        };
-
-        match group_index.get(&(item.size, hash.clone())) {
-            Some(&group_id) => groups[group_id].items.push(dup_item),
-            None => {
-                let group_id = groups.len();
-                groups.push(DuplicateGroup {
-                    hash,
-                    size: item.size,
-                    items: vec![dup_item],
-                });
-                group_index.insert((item.size, groups[group_id].hash.clone()), group_id);
-            }
-        }
-    }
-
-    // Keep only groups with 2+ items
-    groups.retain(|g| g.items.len() >= 2);
-
-    // Sort items within each group: shortest path first, then alphabetical
-    for group in &mut groups {
-        group
-            .items
-            .sort_by(|a, b| a.path.len().cmp(&b.path.len()).then_with(|| a.path.cmp(&b.path)));
-    }
-
-    // Sort groups by size descending (largest duplicates first)
-    groups.sort_by(|a, b| b.size.cmp(&a.size));
-
-    let _ = app.emit(
-        "analyze-progress",
-        db::ScanProgress {
-            stage: "Concluído".to_string(),
-            current: total,
-            total,
-        },
-    );
-
-    Ok(DuplicateAnalysis {
-        groups,
-        unreadable_count,
+        Ok(DuplicateAnalysis {
+            groups,
+            unreadable_count,
+        })
     })
+    .await
+    .map_err(|e| format!("Falha ao analisar duplicados: {e}"))?
 }
 
 /// Removes a duplicate item. The hash revalidation and the file deletion run
@@ -671,77 +834,83 @@ pub async fn analyze_duplicates(
 /// responsive while a large file is hashed or moved to the trash.
 #[tauri::command]
 pub async fn remove_duplicate(
-    state: State<'_, DbState>,
+    app: AppHandle,
     collection_id: Option<i64>,
     item_id: i64,
     delete_from_disk: bool,
     expected_hash: Option<String>,
 ) -> Result<RemoveDuplicateResult, String> {
-    let item = {
-        let conn = state.0.lock().map_err(|e| e.to_string())?;
-        db::get_item_by_id(&conn, item_id)?
-            .ok_or_else(|| "Item não encontrado".to_string())?
-    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<DbState>();
+        let item = {
+            let conn = state.0.lock().map_err(|e| e.to_string())?;
+            db::get_item_by_id(&conn, item_id)?
+                .ok_or_else(|| "Item não encontrado".to_string())?
+        };
 
-    // Safety: when a collection is given, ensure the item belongs to it
-    if let Some(expected_collection) = collection_id {
-        if item.collection_id != expected_collection {
-            return Err("O item não pertence a esta coleção".to_string());
+        // Safety: when a collection is given, ensure the item belongs to it
+        if let Some(expected_collection) = collection_id {
+            if item.collection_id != expected_collection {
+                return Err("O item não pertence a esta coleção".to_string());
+            }
         }
-    }
 
-    if !delete_from_disk {
-        let conn = state.0.lock().map_err(|e| e.to_string())?;
-        db::delete_item(&conn, item.id)?;
-        return Ok(RemoveDuplicateResult {
-            removed_from_disk: false,
-            file_missing: false,
-            hash_changed: false,
-            affected_other_collections: 0,
-        });
-    }
+        if !delete_from_disk {
+            let conn = state.0.lock().map_err(|e| e.to_string())?;
+            db::delete_item(&conn, item.id)?;
+            return Ok(RemoveDuplicateResult {
+                removed_from_disk: false,
+                file_missing: false,
+                hash_changed: false,
+                affected_other_collections: 0,
+            });
+        }
 
-    // Delete from disk flow with revalidation
-    let path = Path::new(&item.path);
+        // Delete from disk flow with revalidation
+        let path = Path::new(&item.path);
 
-    if !path.exists() {
-        // File already gone: clean up records across all collections
+        if !path.exists() {
+            // File already gone: clean up records across all collections
+            let affected = {
+                let conn = state.0.lock().map_err(|e| e.to_string())?;
+                db::delete_item_by_path_all_collections(&conn, &item.path)?
+            };
+            return Ok(RemoveDuplicateResult {
+                removed_from_disk: false,
+                file_missing: true,
+                hash_changed: false,
+                affected_other_collections: affected.saturating_sub(1),
+            });
+        }
+
+        // Revalidate content hash before deleting
+        if let Some(expected) = expected_hash {
+            let current_hash = sha256_file(&item.path)?;
+            if current_hash != expected {
+                return Err(
+                    "O arquivo foi alterado após a análise. Reexecute a análise de duplicados."
+                        .to_string(),
+                );
+            }
+        }
+
+        trash::delete(path)
+            .map_err(|e| format!("Não foi possível enviar o arquivo para a Lixeira: {e}"))?;
+
         let affected = {
             let conn = state.0.lock().map_err(|e| e.to_string())?;
             db::delete_item_by_path_all_collections(&conn, &item.path)?
         };
-        return Ok(RemoveDuplicateResult {
-            removed_from_disk: false,
-            file_missing: true,
+
+        Ok(RemoveDuplicateResult {
+            removed_from_disk: true,
+            file_missing: false,
             hash_changed: false,
             affected_other_collections: affected.saturating_sub(1),
-        });
-    }
-
-    // Revalidate content hash before deleting
-    if let Some(expected) = expected_hash {
-        let current_hash = sha256_file(&item.path)?;
-        if current_hash != expected {
-            return Err(
-                "O arquivo foi alterado após a análise. Reexecute a análise de duplicados.".to_string(),
-            );
-        }
-    }
-
-    trash::delete(path)
-        .map_err(|e| format!("Não foi possível enviar o arquivo para a Lixeira: {e}"))?;
-
-    let affected = {
-        let conn = state.0.lock().map_err(|e| e.to_string())?;
-        db::delete_item_by_path_all_collections(&conn, &item.path)?
-    };
-
-    Ok(RemoveDuplicateResult {
-        removed_from_disk: true,
-        file_missing: false,
-        hash_changed: false,
-        affected_other_collections: affected.saturating_sub(1),
+        })
     })
+    .await
+    .map_err(|e| format!("Falha ao remover duplicado: {e}"))?
 }
 
 #[tauri::command]
@@ -791,7 +960,7 @@ pub fn reveal_in_folder(app: AppHandle, path: String) -> Result<(), String> {
 // Image file picker for collection icon
 
 #[tauri::command]
-pub fn pick_image_file(app: AppHandle) -> Result<Option<String>, String> {
+pub async fn pick_image_file(app: AppHandle) -> Result<Option<String>, String> {
     use std::sync::mpsc::channel;
 
     let (tx, rx) = channel();
@@ -805,7 +974,8 @@ pub fn pick_image_file(app: AppHandle) -> Result<Option<String>, String> {
             let _ = tx.send(path);
         });
 
-    match rx.recv() {
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn_blocking(move || match rx.recv() {
         Ok(Some(path)) => {
             let picked = path.into_path().ok().map(|p| p.display().to_string());
             eprintln!("[pick_image_file] caminho selecionado: {:?}", picked);
@@ -814,14 +984,16 @@ pub fn pick_image_file(app: AppHandle) -> Result<Option<String>, String> {
             // the asset protocol scope may not cover the original location,
             // but always covers the cache directory.
             let cached = match picked {
-                Some(ref p) => Some(db::stage_image_in_cache(&app, p)?),
+                Some(ref p) => Some(db::stage_image_in_cache(&app_clone, p)?),
                 None => None,
             };
             Ok(cached)
         }
         Ok(None) => Ok(None),
         Err(e) => Err(format!("Falha ao obter imagem: {e}")),
-    }
+    })
+    .await
+    .map_err(|e| format!("Falha ao aguardar seleção de imagem: {e}"))?
 }
 
 // Thumbnail regeneration for selected items
@@ -833,97 +1005,108 @@ pub fn pick_image_file(app: AppHandle) -> Result<Option<String>, String> {
 #[tauri::command]
 pub async fn regenerate_thumbnails(
     app: AppHandle,
-    state: State<'_, DbState>,
     collection_id: i64,
     item_ids: Vec<i64>,
 ) -> Result<RegenerateThumbnailsResult, String> {
-    let cache = db::cache_dir(&app)?;
-    let resource_dir = app
-        .path()
-        .resource_dir()
-        .map_err(|e| format!("Não foi possível localizar os recursos do aplicativo: {e}"))?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<DbState>();
+        let cache = db::cache_dir(&app)?;
+        let resource_dir = app
+            .path()
+            .resource_dir()
+            .map_err(|e| format!("Não foi possível localizar os recursos do aplicativo: {e}"))?;
+        let pdfium = crate::pdfium_loader::load_pdfium(&resource_dir).ok();
 
-    let total = item_ids.len();
-    let mut regenerated = 0usize;
-    let mut failed = 0usize;
-    let mut failed_paths: Vec<String> = Vec::new();
+        let total = item_ids.len();
+        let mut regenerated = 0usize;
+        let mut failed = 0usize;
+        let mut failed_paths: Vec<String> = Vec::new();
 
-    for (index, item_id) in item_ids.iter().enumerate() {
+        for (index, item_id) in item_ids.iter().enumerate() {
+            let _ = app.emit(
+                "regenerate-progress",
+                db::ScanProgress {
+                    stage: "Gerando miniaturas".to_string(),
+                    current: index + 1,
+                    total,
+                },
+            );
+
+            let item = {
+                let conn = state.0.lock().map_err(|e| e.to_string())?;
+                db::get_item_by_id(&conn, *item_id)?
+            };
+
+            let Some(item) = item else {
+                eprintln!("[regenerate] Item {item_id} não encontrado, ignorando");
+                failed += 1;
+                continue;
+            };
+
+            if item.collection_id != collection_id {
+                eprintln!("[regenerate] Item {item_id} não pertence à coleção {collection_id}, ignorando");
+                failed += 1;
+                continue;
+            }
+
+            match thumbnails::render_thumbnail_with_pdfium(
+                &item.path,
+                &item.file_type,
+                &cache,
+                &resource_dir,
+                pdfium.as_ref(),
+            ) {
+                Ok(output) => {
+                    {
+                        let conn = state.0.lock().map_err(|e| e.to_string())?;
+                        db::set_item_thumbnail(
+                            &conn,
+                            item.id,
+                            output.page_count,
+                            Some(&output.thumbnail_key),
+                            ThumbnailStatus::Ready,
+                        )?;
+                    }
+                    if let Some(stats) = output.embroidery_stats {
+                        let conn = state.0.lock().map_err(|e| e.to_string())?;
+                        db::set_item_embroidery_stats(
+                            &conn,
+                            item.id,
+                            stats.stitch_count,
+                            stats.color_count,
+                            stats.color_changes,
+                            stats.width_mm,
+                            stats.height_mm,
+                        )?;
+                    }
+                    regenerated += 1;
+                }
+                Err(e) => {
+                    eprintln!("[regenerate] Erro ao regenerar miniatura de {}: {}", item.path, e);
+                    failed_paths.push(item.path.clone());
+                    failed += 1;
+                }
+            }
+        }
+
         let _ = app.emit(
             "regenerate-progress",
             db::ScanProgress {
-                stage: "Gerando miniaturas".to_string(),
-                current: index + 1,
+                stage: "Concluído".to_string(),
+                current: total,
                 total,
             },
         );
 
-        let item = {
-            let conn = state.0.lock().map_err(|e| e.to_string())?;
-            db::get_item_by_id(&conn, *item_id)?
-        };
-
-        let Some(item) = item else {
-            eprintln!("[regenerate] Item {item_id} não encontrado, ignorando");
-            failed += 1;
-            continue;
-        };
-
-        if item.collection_id != collection_id {
-            eprintln!("[regenerate] Item {item_id} não pertence à coleção {collection_id}, ignorando");
-            failed += 1;
-            continue;
-        }
-
-        match thumbnails::render_thumbnail(&item.path, &item.file_type, &cache, &resource_dir) {
-            Ok(output) => {
-                {
-                    let conn = state.0.lock().map_err(|e| e.to_string())?;
-                    db::set_item_thumbnail(
-                        &conn,
-                        item.id,
-                        output.page_count,
-                        Some(&output.thumbnail_key),
-                        ThumbnailStatus::Ready,
-                    )?;
-                }
-                if let Some(stats) = output.embroidery_stats {
-                    let conn = state.0.lock().map_err(|e| e.to_string())?;
-                    db::set_item_embroidery_stats(
-                        &conn,
-                        item.id,
-                        stats.stitch_count,
-                        stats.color_count,
-                        stats.color_changes,
-                        stats.width_mm,
-                        stats.height_mm,
-                    )?;
-                }
-                regenerated += 1;
-            }
-            Err(e) => {
-                eprintln!("[regenerate] Erro ao regenerar miniatura de {}: {}", item.path, e);
-                failed_paths.push(item.path.clone());
-                failed += 1;
-            }
-        }
-    }
-
-    let _ = app.emit(
-        "regenerate-progress",
-        db::ScanProgress {
-            stage: "Concluído".to_string(),
-            current: total,
-            total,
-        },
-    );
-
-    Ok(RegenerateThumbnailsResult {
-        requested: total,
-        regenerated,
-        failed,
-        failed_paths,
+        Ok(RegenerateThumbnailsResult {
+            requested: total,
+            regenerated,
+            failed,
+            failed_paths,
+        })
     })
+    .await
+    .map_err(|e| format!("Falha ao regenerar miniaturas: {e}"))?
 }
 
 #[tauri::command]
@@ -1067,12 +1250,35 @@ pub async fn generate_item_tags(
 
 /// Batch tagging job: runs on a background thread, emits `tagging-progress`
 /// and `tagging-done` events, and can be cancelled via `cancel_tagging`.
+struct TagClearGuard {
+    app: AppHandle,
+    collection_id: i64,
+}
+
+impl Drop for TagClearGuard {
+    fn drop(&mut self) {
+        if let Some(cancels) = self.app.try_state::<crate::TagCancels>() {
+            cancels.clear(self.collection_id);
+        }
+    }
+}
+
 #[tauri::command]
 pub fn generate_collection_tags(
     app: AppHandle,
     collection_id: i64,
     only_missing: bool,
 ) -> Result<(), String> {
+    if let Some(cancels) = app.try_state::<crate::TagCancels>() {
+        if !cancels.try_mark_active(collection_id) {
+            return Err("Já existe uma geração de tags em andamento para esta coleção.".to_string());
+        }
+    }
+    let guard = TagClearGuard {
+        app: app.clone(),
+        collection_id,
+    };
+
     let resource_dir = app
         .path()
         .resource_dir()
@@ -1099,13 +1305,9 @@ pub fn generate_collection_tags(
         return Ok(());
     }
 
-    // Mark as active before spawning so an immediate cancel is honored.
-    if let Some(cancels) = app.try_state::<crate::TagCancels>() {
-        cancels.mark_active(collection_id);
-    }
-
     let total = item_ids.len();
     std::thread::spawn(move || {
+        let _guard = guard;
         let state = app.state::<DbState>();
         let mut generated = 0usize;
         let mut failed = 0usize;
@@ -1185,9 +1387,6 @@ pub fn generate_collection_tags(
                 failed_paths,
             },
         );
-        if let Some(cancels) = app.try_state::<crate::TagCancels>() {
-            cancels.clear(collection_id);
-        }
     });
 
     Ok(())
@@ -1296,6 +1495,19 @@ pub async fn index_item(
 
 // ── Tags & settings (LLM tagging) anchor-kept ──
 
+struct IndexClearGuard {
+    app: AppHandle,
+    job_key: i64,
+}
+
+impl Drop for IndexClearGuard {
+    fn drop(&mut self) {
+        if let Some(cancels) = self.app.try_state::<crate::IndexCancels>() {
+            cancels.clear(self.job_key);
+        }
+    }
+}
+
 /// Indexes every pending PDF in the given collections (`None` = all), on a
 /// background thread, emitting `indexing-progress` / `indexing-done`.
 #[tauri::command]
@@ -1304,6 +1516,16 @@ pub fn index_pdfs(
     state: State<'_, DbState>,
     collection_ids: Option<Vec<i64>>,
 ) -> Result<(), String> {
+    if let Some(cancels) = app.try_state::<crate::IndexCancels>() {
+        if !cancels.try_mark_active(INDEX_JOB_KEY) {
+            return Err("Já existe uma indexação de conteúdo em andamento.".to_string());
+        }
+    }
+    let guard = IndexClearGuard {
+        app: app.clone(),
+        job_key: INDEX_JOB_KEY,
+    };
+
     let resource_dir = app
         .path()
         .resource_dir()
@@ -1324,12 +1546,9 @@ pub fn index_pdfs(
         return Ok(());
     }
 
-    if let Some(cancels) = app.try_state::<crate::IndexCancels>() {
-        cancels.mark_active(INDEX_JOB_KEY);
-    }
-
     let total = pending.len();
     std::thread::spawn(move || {
+        let _guard = guard;
         let state = app.state::<DbState>();
         let mut indexed = 0usize;
         let mut no_text = 0usize;
@@ -1413,9 +1632,6 @@ pub fn index_pdfs(
                 failed_paths,
             },
         );
-        if let Some(cancels) = app.try_state::<crate::IndexCancels>() {
-            cancels.clear(INDEX_JOB_KEY);
-        }
     });
 
     Ok(())

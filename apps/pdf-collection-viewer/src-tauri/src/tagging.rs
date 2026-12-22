@@ -75,23 +75,7 @@ pub fn render_pdf_pages_jpeg(
     wanted_pages: i64,
     resource_dir: &Path,
 ) -> Result<Vec<Vec<u8>>, String> {
-    let executable_dir = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf));
-    let resource_candidates = [resource_dir.to_path_buf(), resource_dir.join("resources")];
-    let bindings = resource_candidates
-        .iter()
-        .find_map(|dir| Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path(dir)).ok())
-        .or_else(|| {
-            executable_dir.as_ref().and_then(|dir| {
-                Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path(dir)).ok()
-            })
-        })
-        .map(Ok)
-        .unwrap_or_else(Pdfium::bind_to_system_library)
-        .map_err(|e| format!("Biblioteca pdfium não encontrada: {e}"))?;
-
-    let pdfium = Pdfium::new(bindings);
+    let pdfium = crate::pdfium_loader::load_pdfium(resource_dir)?;
     let document = pdfium
         .load_pdf_from_file(pdf_path, None)
         .map_err(|e| format!("Falha ao abrir PDF: {e}"))?;
@@ -121,14 +105,39 @@ pub fn render_pdf_pages_jpeg(
 
         let mut jpeg = Vec::new();
         let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80);
-        // JPEG does not support RGBA: flatten to RGB (alpha over white).
-        let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+        // JPEG does not support RGBA: composite alpha over a white background.
+        let rgb = flatten_rgba_on_white(&img);
         rgb.write_with_encoder(encoder)
             .map_err(|e| format!("Falha ao codificar JPEG: {e}"))?;
         images.push(jpeg);
     }
 
     Ok(images)
+}
+
+/// Composites an RGBA image over a solid white background so transparent PDF
+/// regions remain white instead of turning black when encoded as JPEG.
+pub(crate) fn flatten_rgba_on_white(img: &image::RgbaImage) -> image::RgbImage {
+    let (width, height) = img.dimensions();
+    let mut rgb = image::RgbImage::new(width, height);
+    for (x, y, px) in img.enumerate_pixels() {
+        let [r, g, b, a] = px.0;
+        let out = match a {
+            0 => [255, 255, 255],
+            255 => [r, g, b],
+            alpha => {
+                let a = alpha as u16;
+                let inv = 255 - a;
+                [
+                    ((r as u16 * a + 255 * inv + 127) / 255) as u8,
+                    ((g as u16 * a + 255 * inv + 127) / 255) as u8,
+                    ((b as u16 * a + 255 * inv + 127) / 255) as u8,
+                ]
+            }
+        };
+        rgb.put_pixel(x, y, image::Rgb(out));
+    }
+    rgb
 }
 
 /// Calls the llama.cpp server and returns the tags parsed from the answer.
@@ -264,5 +273,26 @@ pub fn test_connection(base_url: &str) -> Result<String, String> {
         Ok("Conectado ao llama-server.".to_string())
     } else {
         Err(format!("Servidor respondeu HTTP {status}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::flatten_rgba_on_white;
+    use image::{Rgba, RgbaImage};
+
+    #[test]
+    fn flatten_rgba_on_white_handles_transparent_opaque_and_partial_pixels() {
+        let mut img = RgbaImage::new(3, 1);
+        img.put_pixel(0, 0, Rgba([0, 0, 0, 0]));
+        img.put_pixel(1, 0, Rgba([12, 34, 56, 255]));
+        img.put_pixel(2, 0, Rgba([0, 100, 200, 128]));
+
+        let rgb = flatten_rgba_on_white(&img);
+
+        assert_eq!(rgb.get_pixel(0, 0).0, [255, 255, 255]);
+        assert_eq!(rgb.get_pixel(1, 0).0, [12, 34, 56]);
+        // 128/255 * [0, 100, 200] + 127/255 * [255, 255, 255] = [127, 177, 227]
+        assert_eq!(rgb.get_pixel(2, 0).0, [127, 177, 227]);
     }
 }

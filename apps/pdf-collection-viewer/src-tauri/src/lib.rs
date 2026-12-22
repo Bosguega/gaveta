@@ -3,6 +3,7 @@ pub mod db;
 pub mod embroidery;
 pub mod file_types;
 pub mod indexing;
+pub mod pdfium_loader;
 pub mod scan;
 pub mod scanner;
 pub mod thumbnails;
@@ -25,6 +26,25 @@ impl ScanCancels {
         if let Ok(mut map) = self.0.lock() {
             map.insert(collection_id, AtomicBool::new(false));
         }
+    }
+
+    pub fn try_mark_active(&self, collection_id: i64) -> bool {
+        let Ok(mut map) = self.0.lock() else {
+            return false;
+        };
+        if map.contains_key(&collection_id) {
+            return false;
+        }
+        map.insert(collection_id, AtomicBool::new(false));
+        true
+    }
+
+    pub fn is_active(&self, collection_id: i64) -> bool {
+        self.0
+            .lock()
+            .ok()
+            .map(|map| map.contains_key(&collection_id))
+            .unwrap_or(false)
     }
 
     pub fn is_cancelled(&self, collection_id: i64) -> bool {
@@ -66,6 +86,25 @@ impl TagCancels {
         }
     }
 
+    pub fn try_mark_active(&self, collection_id: i64) -> bool {
+        let Ok(mut map) = self.0.lock() else {
+            return false;
+        };
+        if map.contains_key(&collection_id) {
+            return false;
+        }
+        map.insert(collection_id, AtomicBool::new(false));
+        true
+    }
+
+    pub fn is_active(&self, collection_id: i64) -> bool {
+        self.0
+            .lock()
+            .ok()
+            .map(|map| map.contains_key(&collection_id))
+            .unwrap_or(false)
+    }
+
     pub fn is_cancelled(&self, collection_id: i64) -> bool {
         self.0
             .lock()
@@ -104,6 +143,25 @@ impl IndexCancels {
         if let Ok(mut map) = self.0.lock() {
             map.insert(job_key, AtomicBool::new(false));
         }
+    }
+
+    pub fn try_mark_active(&self, job_key: i64) -> bool {
+        let Ok(mut map) = self.0.lock() else {
+            return false;
+        };
+        if map.contains_key(&job_key) {
+            return false;
+        }
+        map.insert(job_key, AtomicBool::new(false));
+        true
+    }
+
+    pub fn is_active(&self, job_key: i64) -> bool {
+        self.0
+            .lock()
+            .ok()
+            .map(|map| map.contains_key(&job_key))
+            .unwrap_or(false)
     }
 
     pub fn is_cancelled(&self, job_key: i64) -> bool {
@@ -186,5 +244,96 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("erro ao executar o aplicativo Tauri");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{IndexCancels, ScanCancels, TagCancels};
+
+    struct TestGuard<'a> {
+        cancels: &'a ScanCancels,
+        key: i64,
+    }
+
+    impl<'a> Drop for TestGuard<'a> {
+        fn drop(&mut self) {
+            self.cancels.clear(self.key);
+        }
+    }
+
+    #[test]
+    fn duplicate_job_launch_is_rejected_and_independent_keys_work() {
+        let cancels = ScanCancels::new();
+
+        assert!(cancels.try_mark_active(1));
+        assert!(!cancels.try_mark_active(1));
+        assert!(cancels.try_mark_active(2));
+        assert!(cancels.is_active(1));
+        assert!(cancels.is_active(2));
+
+        cancels.clear(1);
+        assert!(!cancels.is_active(1));
+        assert!(cancels.is_active(2));
+        assert!(cancels.try_mark_active(1));
+    }
+
+    #[test]
+    fn cancellation_is_isolated_per_key() {
+        let tags = TagCancels::default();
+        assert!(tags.try_mark_active(10));
+        assert!(tags.try_mark_active(20));
+
+        assert!(tags.cancel(10));
+        assert!(tags.is_cancelled(10));
+        assert!(!tags.is_cancelled(20));
+
+        tags.clear(10);
+        assert!(!tags.is_active(10));
+        assert!(tags.is_active(20));
+    }
+
+    #[test]
+    fn raii_guard_releases_state_on_normal_return_error_and_panic() {
+        let cancels = ScanCancels::new();
+
+        // Normal completion
+        {
+            assert!(cancels.try_mark_active(1));
+            let _guard = TestGuard { cancels: &cancels, key: 1 };
+        }
+        assert!(!cancels.is_active(1));
+        assert!(cancels.try_mark_active(1));
+        cancels.clear(1);
+
+        // Early error return
+        let res: Result<(), &str> = (|| {
+            assert!(cancels.try_mark_active(2));
+            let _guard = TestGuard { cancels: &cancels, key: 2 };
+            Err("erro")
+        })();
+        assert!(res.is_err());
+        assert!(!cancels.is_active(2));
+
+        // Panic
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert!(cancels.try_mark_active(3));
+            let _guard = TestGuard { cancels: &cancels, key: 3 };
+            panic!("falha inesperada");
+        }));
+        assert!(panicked.is_err());
+        assert!(!cancels.is_active(3));
+        assert!(cancels.try_mark_active(3));
+    }
+
+    #[test]
+    fn index_cancels_prevents_concurrent_global_job() {
+        let index = IndexCancels::default();
+        assert!(index.try_mark_active(0));
+        assert!(!index.try_mark_active(0));
+        assert!(index.cancel(0));
+        assert!(index.is_cancelled(0));
+        index.clear(0);
+        assert!(index.try_mark_active(0));
+    }
 }
 

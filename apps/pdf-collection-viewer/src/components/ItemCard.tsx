@@ -29,6 +29,7 @@ export function ItemCard({ item, selected, refreshKey, onSelect, onOpen, onQuick
     const contextMenuRef = useRef<HTMLDivElement | null>(null);
 
     useEffect(() => {
+        if (!contextMenu) return;
         const handleClickOutside = (event: MouseEvent) => {
             if (contextMenuRef.current && !contextMenuRef.current.contains(event.target as Node)) {
                 setContextMenu(null);
@@ -36,7 +37,7 @@ export function ItemCard({ item, selected, refreshKey, onSelect, onOpen, onQuick
         };
         document.addEventListener('mousedown', handleClickOutside);
         return () => document.removeEventListener('mousedown', handleClickOutside);
-    }, []);
+    }, [contextMenu]);
 
     const isEmbroidery = item.file_type === 'embroidery';
     const embroideryDetails = [
@@ -65,6 +66,7 @@ export function ItemCard({ item, selected, refreshKey, onSelect, onOpen, onQuick
     return (
         <>
             <div
+                data-item-id={item.id}
                 className={`group relative bg-white rounded-xl shadow-sm hover:shadow-md transition-shadow cursor-pointer overflow-hidden ${selected ? 'ring-2 ring-blue-500' : ''}`}
                 onClick={onSelect}
                 onDoubleClick={onOpen}

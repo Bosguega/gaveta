@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use walkdir::WalkDir;
@@ -140,6 +141,8 @@ pub fn cleanup_orphan_cache(cache_dir: &Path, known_keys: &[String]) {
         return;
     };
 
+    let known_set: HashSet<&str> = known_keys.iter().map(String::as_str).collect();
+
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
         // Skip collection assets (icons and generated covers): they are not
@@ -147,7 +150,7 @@ pub fn cleanup_orphan_cache(cache_dir: &Path, known_keys: &[String]) {
         if name.starts_with("collection_icon_") || name.starts_with("collection_cover_") {
             continue;
         }
-        if name.ends_with(".webp") && !known_keys.contains(&name) {
+        if name.ends_with(".webp") && !known_set.contains(name.as_str()) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -196,6 +199,26 @@ mod tests {
 
         assert!(thumb.exists(), "cache nao deve ser apagado com indice vazio");
         assert!(cover.exists(), "capa nao deve ser apagada com indice vazio");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_orphan_cache_preserves_large_known_set_and_removes_orphans() {
+        let dir = std::env::temp_dir().join(format!("cvc_test_large_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let mut known_keys: Vec<String> = (0..5000).map(|i| format!("known_{i}.webp")).collect();
+        let kept = dir.join("known_4999.webp");
+        let orphan = dir.join("orphan_extra.webp");
+        std::fs::write(&kept, b"x").unwrap();
+        std::fs::write(&orphan, b"x").unwrap();
+
+        cleanup_orphan_cache(&dir, &known_keys);
+
+        assert!(kept.exists(), "thumbnail conhecida deve permanecer");
+        assert!(!orphan.exists(), "thumbnail órfã deve ser removida");
+        known_keys.clear();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

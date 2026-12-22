@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createLatestRequest } from '@/utils/latestRequest';
+import { findItemPage } from '@/utils/pagination';
 import { useTagJobStore } from '@/store/useTagJobStore';
 import { ItemCard } from '@/components/ItemCard';
 import { DuplicateAnalysisModal } from '@/components/DuplicateAnalysisModal';
@@ -60,6 +61,7 @@ export function CollectionPage() {
         setFocusedItemId,
         closeCollection,
         items,
+        itemsLoaded,
         setItems,
         isUpdating,
         setIsUpdating,
@@ -125,6 +127,7 @@ export function CollectionPage() {
 
     // QuickLook State
     const [quickLookIndex, setQuickLookIndex] = useState<number | null>(null);
+    const [scrollTargetId, setScrollTargetId] = useState<number | null>(null);
 
     const navigationVersion = useAppStore((state) => state.navigationVersion);
     const itemRequests = useRef(createLatestRequest());
@@ -471,6 +474,37 @@ export function CollectionPage() {
         () => filteredAndSorted.slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage),
         [filteredAndSorted, currentPage, itemsPerPage],
     );
+
+    // Handle focused item from global search: jump to its page, select it, and scroll it into view
+    useEffect(() => {
+        if (focusedItemId === null || !itemsLoaded) return;
+
+        const targetPage = findItemPage(filteredAndSorted, focusedItemId, itemsPerPage);
+        if (targetPage !== null) {
+            setSelectedItems([focusedItemId]);
+            setPage(targetPage);
+            setScrollTargetId(focusedItemId);
+        }
+        setFocusedItemId(null);
+    }, [focusedItemId, itemsLoaded, filteredAndSorted, itemsPerPage, setSelectedItems, setFocusedItemId]);
+
+    useEffect(() => {
+        if (scrollTargetId === null) return;
+
+        if (!pageItems.some((it) => it.id === scrollTargetId)) {
+            if (!filteredAndSorted.some((it) => it.id === scrollTargetId)) {
+                setScrollTargetId(null);
+            }
+            return;
+        }
+
+        const frame = window.requestAnimationFrame(() => {
+            const card = document.querySelector<HTMLElement>(`[data-item-id="${scrollTargetId}"]`);
+            card?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            setScrollTargetId(null);
+        });
+        return () => window.cancelAnimationFrame(frame);
+    }, [scrollTargetId, pageItems, filteredAndSorted]);
 
     // Grouping by folder
     const groupedItems = useMemo(() => {

@@ -41,11 +41,23 @@ pub fn render_thumbnail(
     cache_dir: &Path,
     resource_dir: &Path,
 ) -> Result<ThumbnailOutput, String> {
+    render_thumbnail_with_pdfium(path, file_type, cache_dir, resource_dir, None)
+}
+
+/// Variant of `render_thumbnail` that reuses an already-bound `Pdfium` instance
+/// on the same thread when processing a batch of files.
+pub fn render_thumbnail_with_pdfium(
+    path: &str,
+    file_type: &str,
+    cache_dir: &Path,
+    resource_dir: &Path,
+    pdfium: Option<&Pdfium>,
+) -> Result<ThumbnailOutput, String> {
     let key = thumbnail_key(path);
     let ft = FileType::from_str(file_type);
 
     match ft {
-        FileType::Pdf => match generate_pdf_thumbnail(path, cache_dir, resource_dir) {
+        FileType::Pdf => match generate_pdf_thumbnail(path, cache_dir, resource_dir, pdfium) {
             Ok(page_count) => Ok(ThumbnailOutput {
                 thumbnail_key: key,
                 page_count,
@@ -79,25 +91,18 @@ fn generate_pdf_thumbnail(
     pdf_path: &str,
     cache_dir: &Path,
     resource_dir: &Path,
+    pdfium: Option<&Pdfium>,
 ) -> Result<Option<i64>, String> {
     let key = thumbnail_key(pdf_path);
 
-    // Bind explicitly so a missing runtime library becomes a recoverable PDF
-    // thumbnail error instead of crashing the application.
-    let executable_dir = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(Path::to_path_buf));
-    let resource_candidates = [resource_dir.to_path_buf(), resource_dir.join("resources")];
-    let bindings = resource_candidates
-        .iter()
-        .find_map(|dir| Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path(dir)).ok())
-        .or_else(|| executable_dir.as_ref().and_then(|dir| {
-            Pdfium::bind_to_library(Pdfium::pdfium_platform_library_name_at_path(dir)).ok()
-        }))
-        .map(Ok)
-        .unwrap_or_else(Pdfium::bind_to_system_library)
-        .map_err(|e| format!("Não foi possível carregar o Pdfium: {e}"))?;
-    let pdfium = Pdfium::new(bindings);
+    let owned_pdfium;
+    let pdfium = match pdfium {
+        Some(instance) => instance,
+        None => {
+            owned_pdfium = crate::pdfium_loader::load_pdfium(resource_dir)?;
+            &owned_pdfium
+        }
+    };
     let document = pdfium
         .load_pdf_from_file(pdf_path, None)
         .map_err(|e| format!("Falha ao abrir PDF: {e}"))?;

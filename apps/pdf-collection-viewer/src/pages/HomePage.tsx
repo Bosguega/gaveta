@@ -1,5 +1,6 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { listen } from '@tauri-apps/api/event';
+import { createLatestRequest } from '@/utils/latestRequest';
 import { CollectionCard } from '@/components/CollectionCard';
 import { CollectionForm } from '@/components/CollectionForm';
 import { ItemThumbnail } from '@/components/common/ItemThumbnail';
@@ -51,6 +52,7 @@ export function HomePage() {
     const [scope, setScope] = useState<number[] | null>(null);
     const [scopeMenuOpen, setScopeMenuOpen] = useState(false);
     const [showDuplicates, setShowDuplicates] = useState(false);
+    const searchRequests = useRef(createLatestRequest());
 
     const loadCollections = async () => {
         try {
@@ -71,6 +73,7 @@ export function HomePage() {
     useEffect(() => {
         const query = globalSearch.trim();
         if (!query) {
+            searchRequests.current.invalidate();
             setSearchResults([]);
             setContentResults([]);
             setSearching(false);
@@ -79,26 +82,40 @@ export function HomePage() {
 
         setSearching(true);
         const timer = setTimeout(() => {
-            searchAllItems(query, 50, scope)
+            const isCurrent = searchRequests.current.begin();
+            const itemsReq = searchAllItems(query, 50, scope)
                 .then((res) => {
-                    setSearchResults(res);
+                    if (isCurrent()) {
+                        setSearchResults(res);
+                    }
                 })
                 .catch(() => {
-                    setSearchResults([]);
+                    if (isCurrent()) {
+                        setSearchResults([]);
+                    }
+                });
+            const contentReq = searchContent(query, 30, scope)
+                .then((res) => {
+                    if (isCurrent()) {
+                        setContentResults(res);
+                    }
                 })
-                .finally(() => {
+                .catch(() => {
+                    if (isCurrent()) {
+                        setContentResults([]);
+                    }
+                });
+            Promise.allSettled([itemsReq, contentReq]).then(() => {
+                if (isCurrent()) {
                     setSearching(false);
-                });
-            searchContent(query, 30, scope)
-                .then((res) => {
-                    setContentResults(res);
-                })
-                .catch(() => {
-                    setContentResults([]);
-                });
+                }
+            });
         }, 200);
 
-        return () => clearTimeout(timer);
+        return () => {
+            clearTimeout(timer);
+            searchRequests.current.invalidate();
+        };
     }, [globalSearch, scope]);
 
     // Listen to the background content-indexing job
