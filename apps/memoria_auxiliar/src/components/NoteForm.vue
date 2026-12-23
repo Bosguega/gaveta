@@ -22,7 +22,7 @@ watch(() => notesStore.editingNote, (note) => {
     content.value = note.content;
     tags.value = note.tags || '';
     reminder.value = note.reminder_at ? note.reminder_at.slice(0, 16) : null;
-    urlsText.value = (note.urls ?? []).map(item => item.url).join('\n');
+    urlsText.value = (note.urls ?? []).map(item => item.title ? `${item.url} | ${item.title}` : item.url).join('\n');
     error.value = '';
   } else {
     content.value = '';
@@ -159,8 +159,8 @@ function cancel() {
       <p v-if="error" class="error-message">{{ error }}</p>
 
       <div class="urls-input-group">
-        <label for="urls-input">URLs associadas (uma por linha):</label>
-        <textarea id="urls-input" v-model="urlsText" rows="2" placeholder="https://exemplo.com/artigo" />
+        <label for="urls-input">URLs associadas (uma por linha; título opcional após |):</label>
+        <textarea id="urls-input" v-model="urlsText" rows="2" placeholder="https://exemplo.com/artigo | Título da página" />
         <label class="detect-urls-option"><input v-model="detectUrls" type="checkbox" /> Detectar e separar URLs automaticamente do texto</label>
       </div>
 

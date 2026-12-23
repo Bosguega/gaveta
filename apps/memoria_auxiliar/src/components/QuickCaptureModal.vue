@@ -115,8 +115,8 @@ function handleKeydown(e: KeyboardEvent) {
       />
 
       <div class="qc-urls-group">
-        <label for="qc-urls">URLs associadas (uma por linha)</label>
-        <textarea id="qc-urls" v-model="urlsText" rows="2" placeholder="https://exemplo.com/artigo" />
+        <label for="qc-urls">URLs associadas (uma por linha; título opcional após |)</label>
+        <textarea id="qc-urls" v-model="urlsText" rows="2" placeholder="https://exemplo.com/artigo | Título da página" />
         <label class="qc-detect-option"><input v-model="detectUrls" type="checkbox" /> Detectar e separar URLs do texto automaticamente</label>
       </div>
       <p v-if="saveError" class="qc-error">{{ saveError }}</p>

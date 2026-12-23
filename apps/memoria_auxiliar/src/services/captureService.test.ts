@@ -40,6 +40,12 @@ describe('prepareCapture', () => {
     expect(result.urls).toEqual([{ url: 'https://example.com/' }]);
   });
 
+  it('preserva título opcional das referências manuais', () => {
+    const result = prepareCapture('Ler depois', '', false, 'https://example.com/artigo | Artigo importante');
+
+    expect(result.urls).toEqual([{ url: 'https://example.com/artigo', title: 'Artigo importante' }]);
+  });
+
   it('rejeita URL manual que não seja HTTP ou HTTPS', () => {
     const result = prepareCapture('Abrir arquivo depois', '', true, 'file:///C:/arquivo.pdf');
 

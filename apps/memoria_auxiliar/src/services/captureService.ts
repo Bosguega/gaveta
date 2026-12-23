@@ -36,22 +36,27 @@ export function prepareCapture(
 ): PreparedCapture {
   let content = rawContent.trim();
   const urls: NoteUrlInput[] = [];
-  const seen = new Set<string>();
-
-  const addUrl = (value: string): boolean => {
+  const addUrl = (value: string, title?: string): boolean => {
     const normalized = normalizeUrl(value);
     if (!normalized) return false;
-    if (!seen.has(normalized)) {
-      seen.add(normalized);
-      urls.push({ url: normalized });
+    const cleanTitle = title?.trim();
+    const existing = urls.find((item) => item.url === normalized);
+    if (!existing) {
+      urls.push({ url: normalized, ...(cleanTitle ? { title: cleanTitle } : {}) });
+    } else if (cleanTitle && !existing.title) {
+      existing.title = cleanTitle;
     }
     return true;
   };
 
   for (const line of explicitUrlsText.split(/\r?\n/)) {
     const value = line.trim();
-    if (value && !addUrl(value)) {
-      return { content, tags: rawTags, urls: [], error: `URL inválida: ${value}` };
+    if (!value) continue;
+    const separator = value.indexOf('|');
+    const url = separator >= 0 ? value.slice(0, separator).trim() : value;
+    const title = separator >= 0 ? value.slice(separator + 1).trim() : undefined;
+    if (!addUrl(url, title)) {
+      return { content, tags: rawTags, urls: [], error: `URL inválida: ${url}` };
     }
   }
 
