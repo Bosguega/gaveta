@@ -5,7 +5,7 @@ Este documento descreve o endpoint local preparado para a futura extensão Chrom
 ## Endpoint
 
 - Método: `POST`
-- URL: `http://127.0.0.1:32173/capture`
+- URL padrão: `http://127.0.0.1:32173/capture` (usa a mesma porta configurada para a sincronização; se `sync_port` for alterada, a extensão deve usar essa porta).
 - Autenticação: `Authorization: Bearer <browser_capture_token>`
 - O aplicativo Memória Auxiliar precisa estar aberto.
 - O endpoint aceita somente conexões cujo IP remoto seja loopback. O listener continua compartilhado com a sincronização Android, mas a rota do navegador não aceita conexões da rede local.

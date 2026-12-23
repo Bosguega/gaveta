@@ -90,7 +90,7 @@ async function submit() {
   // A normalização e validação ficam centralizadas no serviço de captura.
   const saved = await props.onSave(value, tags.value, pinned, reminder.value, detectUrls.value, urlsText.value);
   if (!saved) {
-    error.value = 'Não foi possível salvar. O conteúdo continua disponível para tentar novamente.';
+    error.value = notesStore.error?.message || 'Não foi possível salvar. O conteúdo continua disponível para tentar novamente.';
     return;
   }
   content.value = '';

@@ -74,7 +74,7 @@ async function submit() {
   try {
     const saved = await props.onSave(value, tags.value, isPinned.value, reminder.value, detectUrls.value, urlsText.value);
     if (saved) handleClose();
-    else saveError.value = 'Não foi possível salvar. O texto foi mantido para uma nova tentativa.';
+    else saveError.value = notesStore.error?.message || 'Não foi possível salvar. O texto foi mantido para uma nova tentativa.';
   } finally {
     isSaving.value = false;
   }
