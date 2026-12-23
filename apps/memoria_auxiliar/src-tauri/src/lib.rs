@@ -24,7 +24,19 @@ pub struct Note {
     pub reminder_at: Option<String>,
     pub created_at: String,
     pub updated_at: Option<String>,
+    #[serde(default = "default_note_source")]
+    pub source: String,
+    #[serde(default)]
+    pub urls: Vec<NoteUrl>,
 }
+
+fn default_note_source() -> String { "manual".to_string() }
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct NoteUrl { pub id: i64, pub url: String, pub title: Option<String>, pub created_at: String }
+
+#[derive(Deserialize)]
+pub struct NoteUrlInput { pub url: String, pub title: Option<String> }
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct ChatSession {
@@ -197,6 +209,7 @@ fn open_and_migrate_database(app: &tauri::AppHandle) -> Result<Connection, Strin
     connection
         .execute_batch(
             "
+            PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS notes (
                 id INTEGER PRIMARY KEY,
                 content TEXT NOT NULL,
@@ -205,8 +218,19 @@ fn open_and_migrate_database(app: &tauri::AppHandle) -> Result<Connection, Strin
                 pinned INTEGER DEFAULT 0,
                 reminder_at TEXT,
                 created_at TEXT,
-                updated_at TEXT
+                updated_at TEXT,
+                source TEXT NOT NULL DEFAULT 'manual'
             );
+            CREATE TABLE IF NOT EXISTS note_urls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                note_id INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE,
+                UNIQUE(note_id, url)
+            );
+            CREATE INDEX IF NOT EXISTS idx_note_urls_note_id ON note_urls(note_id);
 
             CREATE TABLE IF NOT EXISTS embedding_cache (
                 hash TEXT PRIMARY KEY,
@@ -243,6 +267,7 @@ fn open_and_migrate_database(app: &tauri::AppHandle) -> Result<Connection, Strin
     let _ = connection.execute("ALTER TABLE notes ADD COLUMN pinned INTEGER DEFAULT 0", []);
     let _ = connection.execute("ALTER TABLE notes ADD COLUMN reminder_at TEXT", []);
     let _ = connection.execute("ALTER TABLE notes ADD COLUMN updated_at TEXT", []);
+    let _ = connection.execute("ALTER TABLE notes ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'", []);
     // client_id: identidade da memória criada no celular (UUID gerado na
     // captura). Nullable para não afetar notas antigas nem as criadas no PC;
     // o índice único garante a idempotência dos reenvios. Sem origin,
@@ -253,6 +278,7 @@ fn open_and_migrate_database(app: &tauri::AppHandle) -> Result<Connection, Strin
         [],
     );
 
+    connection.execute_batch("PRAGMA foreign_keys = ON;").map_err(|error| format!("Nao foi possivel ativar foreign keys: {error}"))?;
     ensure_embedding_cache_schema(&connection)?;
 
     Ok(connection)
@@ -375,38 +401,41 @@ fn get_embedding_profile(
         .ok())
 }
 
+fn insert_note_urls(conn: &Connection, note_id: i64, urls: &[NoteUrlInput]) -> Result<Vec<NoteUrl>, String> {
+    for item in urls {
+        let url = item.url.trim();
+        if url.is_empty() { continue; }
+        let created_at = Utc::now().to_rfc3339();
+        conn.execute("INSERT INTO note_urls (note_id, url, title, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(note_id, url) DO UPDATE SET title = excluded.title",
+            params![note_id, url, item.title.as_deref().map(str::trim).filter(|v| !v.is_empty()), created_at])
+            .map_err(|error| format!("Nao foi possivel salvar URL da nota: {error}"))?;
+    }
+    load_note_urls(conn, note_id)
+}
+
+fn load_note_urls(conn: &Connection, note_id: i64) -> Result<Vec<NoteUrl>, String> {
+    let mut statement = conn.prepare("SELECT id, url, title, created_at FROM note_urls WHERE note_id = ?1 ORDER BY id")
+        .map_err(|error| format!("Nao foi possivel preparar URLs da nota: {error}"))?;
+    let rows = statement.query_map(params![note_id], |row| Ok(NoteUrl { id: row.get(0)?, url: row.get(1)?, title: row.get(2)?, created_at: row.get(3)? }))
+        .map_err(|error| format!("Nao foi possivel consultar URLs da nota: {error}"))?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(|error| format!("Nao foi possivel ler URLs da nota: {error}"))
+}
+
 #[tauri::command]
-fn save_note(
-    state: tauri::State<DbState>,
-    content: String,
-    embedding: String,
-    tags: Option<String>,
-    pinned: Option<bool>,
-    reminder_at: Option<String>,
-) -> Result<Note, String> {
-    let conn = state.0.lock().map_err(|e| e.to_string())?;
+fn save_note(state: tauri::State<DbState>, content: String, embedding: String, tags: Option<String>, pinned: Option<bool>, reminder_at: Option<String>, source: Option<String>, urls: Option<Vec<NoteUrlInput>>) -> Result<Note, String> {
+    let mut conn = state.0.lock().map_err(|e| e.to_string())?;
+    let tx = conn.transaction().map_err(|e| format!("Nao foi possivel iniciar transacao: {e}"))?;
     let created_at = Utc::now().to_rfc3339();
     let tags_val = tags.unwrap_or_default();
     let pinned_val = if pinned.unwrap_or(false) { 1 } else { 0 };
-
-    conn.execute(
-        "INSERT INTO notes (content, embedding, tags, pinned, reminder_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![content, embedding, tags_val, pinned_val, reminder_at, created_at, created_at],
-    )
-    .map_err(|error| format!("Nao foi possivel salvar a nota: {error}"))?;
-
-    let id = conn.last_insert_rowid();
-
-    Ok(Note {
-        id,
-        content,
-        embedding,
-        tags: tags_val,
-        pinned: pinned_val == 1,
-        reminder_at,
-        created_at: created_at.clone(),
-        updated_at: Some(created_at),
-    })
+    let source_val = source.filter(|v| !v.trim().is_empty()).unwrap_or_else(default_note_source);
+    tx.execute("INSERT INTO notes (content, embedding, tags, pinned, reminder_at, created_at, updated_at, source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![content, embedding, tags_val, pinned_val, reminder_at, created_at, created_at, source_val])
+        .map_err(|error| format!("Nao foi possivel salvar a nota: {error}"))?;
+    let id = tx.last_insert_rowid();
+    let saved_urls = insert_note_urls(&tx, id, &urls.unwrap_or_default())?;
+    tx.commit().map_err(|e| format!("Nao foi possivel confirmar nota: {e}"))?;
+    Ok(Note { id, content, embedding, tags: tags_val, pinned: pinned_val == 1, reminder_at, created_at: created_at.clone(), updated_at: Some(created_at), source: source_val, urls: saved_urls })
 }
 
 /// Insere uma memória vinda do celular de forma idempotente.
@@ -438,8 +467,8 @@ fn insert_synced_note(
     }
 
     conn.execute(
-        "INSERT INTO notes (content, embedding, tags, pinned, reminder_at, created_at, updated_at, client_id)
-         VALUES (?1, '[]', ?2, 0, NULL, ?3, ?3, ?4)",
+        "INSERT INTO notes (content, embedding, tags, pinned, reminder_at, created_at, updated_at, client_id, source)
+         VALUES (?1, '[]', ?2, 0, NULL, ?3, ?3, ?4, 'android')",
         params![content, tags, created_at, client_id],
     )
     .map_err(|error| format!("Nao foi possivel salvar memoria sincronizada: {error}"))?;
@@ -741,9 +770,8 @@ fn list_notes(state: tauri::State<DbState>) -> Result<Vec<Note>, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     let mut statement = conn
         .prepare(
-            "SELECT id, content, embedding, COALESCE(tags, ''), COALESCE(pinned, 0), reminder_at, created_at, updated_at 
-             FROM notes 
-             ORDER BY pinned DESC, id DESC",
+            "SELECT id, content, embedding, COALESCE(tags, ''), COALESCE(pinned, 0), reminder_at, created_at, updated_at, COALESCE(source, 'manual')
+             FROM notes ORDER BY pinned DESC, id DESC",
         )
         .map_err(|error| format!("Nao foi possivel preparar consulta: {error}"))?;
 
@@ -759,12 +787,16 @@ fn list_notes(state: tauri::State<DbState>) -> Result<Vec<Note>, String> {
                 reminder_at: row.get(5)?,
                 created_at: row.get(6)?,
                 updated_at: row.get(7)?,
+                source: row.get(8)?,
+                urls: Vec::new(),
             })
         })
         .map_err(|error| format!("Nao foi possivel listar notas: {error}"))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("Nao foi possivel ler notas: {error}"))?;
 
+    let mut notes = notes;
+    for note in &mut notes { note.urls = load_note_urls(&conn, note.id)?; }
     Ok(notes)
 }
 
@@ -780,11 +812,10 @@ fn search_notes_text(
 
     let mut statement = conn
         .prepare(
-            "SELECT id, content, embedding, COALESCE(tags, ''), COALESCE(pinned, 0), reminder_at, created_at, updated_at 
-             FROM notes 
-             WHERE LOWER(content) LIKE ?1 OR LOWER(tags) LIKE ?1 
-             ORDER BY pinned DESC, id DESC 
-             LIMIT ?2",
+            "SELECT DISTINCT n.id, n.content, n.embedding, COALESCE(n.tags, ''), COALESCE(n.pinned, 0), n.reminder_at, n.created_at, n.updated_at, COALESCE(n.source, 'manual')
+             FROM notes n LEFT JOIN note_urls u ON u.note_id = n.id
+             WHERE LOWER(n.content) LIKE ?1 OR LOWER(n.tags) LIKE ?1 OR LOWER(u.url) LIKE ?1 OR LOWER(COALESCE(u.title, '')) LIKE ?1
+             ORDER BY n.pinned DESC, n.id DESC LIMIT ?2",
         )
         .map_err(|error| format!("Nao foi possivel preparar busca por texto: {error}"))?;
 
@@ -800,12 +831,16 @@ fn search_notes_text(
                 reminder_at: row.get(5)?,
                 created_at: row.get(6)?,
                 updated_at: row.get(7)?,
+                source: row.get(8)?,
+                urls: Vec::new(),
             })
         })
         .map_err(|error| format!("Nao foi possivel executar busca por texto: {error}"))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("Nao foi possivel ler resultados: {error}"))?;
 
+    let mut notes = notes;
+    for note in &mut notes { note.urls = load_note_urls(&conn, note.id)?; }
     Ok(notes)
 }
 
@@ -875,24 +910,21 @@ fn delete_note(
 
 #[tauri::command]
 fn update_note(
-    state: tauri::State<DbState>,
-    id: i64,
-    content: String,
-    embedding: String,
-    tags: Option<String>,
-    pinned: Option<bool>,
-    reminder_at: Option<String>,
+    state: tauri::State<DbState>, id: i64, content: String, embedding: String,
+    tags: Option<String>, pinned: Option<bool>, reminder_at: Option<String>, urls: Option<Vec<NoteUrlInput>>,
 ) -> Result<(), String> {
-    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let mut conn = state.0.lock().map_err(|e| e.to_string())?;
+    let tx = conn.transaction().map_err(|e| format!("Nao foi possivel iniciar transacao: {e}"))?;
     let updated_at = Utc::now().to_rfc3339();
     let tags_val = tags.unwrap_or_default();
     let pinned_val = if pinned.unwrap_or(false) { 1 } else { 0 };
 
-    conn.execute(
-        "UPDATE notes SET content = ?1, embedding = ?2, tags = ?3, pinned = ?4, reminder_at = ?5, updated_at = ?6 WHERE id = ?7",
-        params![content, embedding, tags_val, pinned_val, reminder_at, updated_at, id],
-    )
-    .map_err(|error| format!("Nao foi possivel atualizar a nota: {error}"))?;
+    tx.execute("UPDATE notes SET content = ?1, embedding = ?2, tags = ?3, pinned = ?4, reminder_at = ?5, updated_at = ?6 WHERE id = ?7",
+        params![content, embedding, tags_val, pinned_val, reminder_at, updated_at, id])
+        .map_err(|error| format!("Nao foi possivel atualizar a nota: {error}"))?;
+    tx.execute("DELETE FROM note_urls WHERE note_id = ?1", params![id]).map_err(|e| format!("Nao foi possivel substituir URLs da nota: {e}"))?;
+    insert_note_urls(&tx, id, &urls.unwrap_or_default())?;
+    tx.commit().map_err(|e| format!("Nao foi possivel confirmar atualizacao: {e}"))?;
     Ok(())
 }
 
@@ -951,11 +983,13 @@ fn import_notes_json(state: tauri::State<DbState>, json_data: String) -> Result<
         let pinned_val = if note.pinned { 1 } else { 0 };
 
         let res = conn.execute(
-            "INSERT INTO notes (content, embedding, tags, pinned, reminder_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![note.content, note.embedding, note.tags, pinned_val, note.reminder_at, created_at, updated_at],
+            "INSERT INTO notes (content, embedding, tags, pinned, reminder_at, created_at, updated_at, source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![note.content, note.embedding, note.tags, pinned_val, note.reminder_at, created_at, updated_at, if note.source.trim().is_empty() { "manual" } else { &note.source }],
         );
         if res.is_ok() {
-            imported += 1;
+            let id = conn.last_insert_rowid();
+            let url_inputs = note.urls.iter().map(|item| NoteUrlInput { url: item.url.clone(), title: item.title.clone() }).collect::<Vec<_>>();
+            if insert_note_urls(&conn, id, &url_inputs).is_ok() { imported += 1; }
         }
     }
 
