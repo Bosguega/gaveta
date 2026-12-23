@@ -4,6 +4,8 @@ import { useDeviceUI } from './composables/useDeviceUI'
 import { notesStore, updateStreak, resetStats, initStats, initTheme, showToast, navigateTo } from './store/notesStore'
 import { listNotes, saveNote, updateNote, deleteNote, deleteAllNotes, togglePinNote, searchNotesText } from './services/databaseService'
 import { getEmbedding, resolveEmbeddingCacheKey } from './services/embeddingService'
+import { prepareCapture } from './services/captureService'
+import { tauriStore } from './services/tauriStore'
 import { createLlamaClient } from '@bosguega/llama-cpp'
 import { listen } from '@tauri-apps/api/event'
 import { buildNotesContext, generateAnswer, summarizeResults } from './services/llmService'
@@ -67,8 +69,20 @@ const relatedNotes = computed<SearchResult[]>(() => {
     return findRelatedNotes(notesStore.notes, note)
 })
 
-async function createNote(content: string, tags = '', pinned = false, reminder_at: string | null = null) {
+async function createNote(
+    rawContent: string,
+    rawTags = '',
+    pinned = false,
+    reminder_at: string | null = null,
+    detectUrls = notesStore.autoDetectUrls,
+    urlsText = '',
+): Promise<boolean> {
+    let saved = false
     await runAction(async () => {
+        const prepared = prepareCapture(rawContent, rawTags, detectUrls, urlsText)
+        if (prepared.error) throw new Error(prepared.error)
+
+        const { content, tags, urls } = prepared
         let embedding: number[] = []
         try {
             embedding = await getEmbedding(content)
@@ -77,30 +91,23 @@ async function createNote(content: string, tags = '', pinned = false, reminder_a
         }
 
         if (notesStore.editingNote) {
-            // Se a geração falhar (servidor de embeddings offline), preserva o vetor
-            // anterior em vez de sobrescrever a nota com um embedding vazio.
-            const previousEmbedding = notesStore.editingNote.parsedEmbedding ?? []
+            const editing = notesStore.editingNote
+            const previousEmbedding = editing.parsedEmbedding ?? []
             const effectiveEmbedding = embedding.length > 0 ? embedding : previousEmbedding
 
-            await updateNote(notesStore.editingNote.id, content, effectiveEmbedding, tags, pinned, reminder_at)
-            const updatedNote: Note = {
-                ...notesStore.editingNote,
-                content,
-                embedding: JSON.stringify(effectiveEmbedding),
-                parsedEmbedding: effectiveEmbedding.length > 0 ? effectiveEmbedding : undefined,
-                tags,
-                pinned,
-                reminder_at,
-                updated_at: new Date().toISOString(),
-            }
-            notesStore.notes = notesStore.notes.map(n => n.id === updatedNote.id ? updatedNote : n)
-            notesStore.results = notesStore.results.map(r => r.note.id === updatedNote.id ? { ...r, note: updatedNote } : r)
+            await updateNote(editing.id, content, effectiveEmbedding, tags, pinned, reminder_at, urls)
+            const freshNotes = await listNotes()
+            const updatedNote = freshNotes.find(note => note.id === editing.id)
+            if (!updatedNote) throw new Error('A nota foi atualizada, mas não foi possível recarregá-la.')
+
+            notesStore.notes = notesStore.notes.map(note => note.id === updatedNote.id ? updatedNote : note)
+            notesStore.results = notesStore.results.map(result => result.note.id === updatedNote.id ? { ...result, note: updatedNote } : result)
             checkDuplicates(content, effectiveEmbedding, updatedNote.id)
             notesStore.editingNote = null
             showToast('Nota atualizada com sucesso!', 'success')
             navigateTo('search')
         } else {
-            const note = await saveNote(content, embedding, tags, pinned, reminder_at)
+            const note = await saveNote(content, embedding, tags, pinned, reminder_at, 'manual', urls)
             note.parsedEmbedding = embedding.length > 0 ? embedding : undefined
             notesStore.notes = [note, ...notesStore.notes]
             updateStreak()
@@ -108,7 +115,9 @@ async function createNote(content: string, tags = '', pinned = false, reminder_a
             showToast('Nota salva com sucesso!', 'success')
             navigateTo('search')
         }
+        saved = true
     }, notesStore.editingNote ? 'Atualizando nota...' : 'Salvando nota...')
+    return saved
 }
 
 /**
@@ -230,6 +239,12 @@ async function clearAllNotes() {
 onMounted(async () => {
     await initTheme()
     await initStats()
+    try {
+        const savedPreference = await tauriStore.get('auto_detect_urls')
+        notesStore.autoDetectUrls = savedPreference !== 'false'
+    } catch {
+        notesStore.autoDetectUrls = true
+    }
     await loadNotes()
     // Notas que chegam pelo servidor de sync do Android (POST /memories):
     // recarrega a lista sem mexer em filtros, busca ativa ou edição em curso.
@@ -474,7 +489,7 @@ onUnmounted(() => {
 
         <!-- TELA: INCLUIR DICAS -->
         <div v-if="notesStore.activeView === 'add'" class="view-container">
-            <NoteForm ref="noteFormRef" @save="createNote" />
+            <NoteForm ref="noteFormRef" :default-detect-urls="notesStore.autoDetectUrls" :on-save="createNote" />
             <section v-if="relatedNotes.length" class="panel related-panel">
                 <h3>Notas relacionadas</h3>
                 <p class="related-hint">Outras memórias semanticamente próximas desta.</p>
@@ -509,7 +524,8 @@ onUnmounted(() => {
     <!-- Quick Capture Floating Modal -->
     <QuickCaptureModal
         v-if="notesStore.quickCaptureOpen"
-        @save="createNote"
+        :default-detect-urls="notesStore.autoDetectUrls"
+        :on-save="createNote"
         @close="notesStore.quickCaptureOpen = false"
     />
 

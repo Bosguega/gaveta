@@ -4,6 +4,7 @@ import AiConfigModal from '../components/AiConfigModal.vue';
 import { exportNotesJson, importNotesJson, listNotes } from '../services/databaseService';
 import { reindexNotes, selectNotesToReindex } from '../services/reindexService';
 import { notesStore, showToast, setTheme } from '../store/notesStore';
+import { tauriStore } from '../services/tauriStore';
 import type { AppTheme } from '../types';
 
 const emit = defineEmits<{
@@ -48,6 +49,18 @@ async function requestNotificationPermission() {
     showToast('Notificações ativadas!', 'success');
   } else {
     showToast('Permissão de notificações negada.', 'error');
+  }
+}
+
+async function updateAutoDetectUrls(event: Event) {
+  const enabled = (event.target as HTMLInputElement).checked;
+  notesStore.autoDetectUrls = enabled;
+  try {
+    await tauriStore.set('auto_detect_urls', String(enabled));
+    showToast(enabled ? 'Detecção automática de URLs ativada.' : 'Detecção automática de URLs desativada.', 'success');
+  } catch (error) {
+    console.error('Não foi possível salvar a preferência de URLs:', error);
+    showToast('Não foi possível salvar a configuração.', 'error');
   }
 }
 
@@ -189,6 +202,15 @@ async function handleReindex() {
             </div>
           </div>
         </div>
+      </div>
+
+      <div class="settings-section">
+        <h3>Captura de memórias</h3>
+        <p class="section-desc">Controle se links encontrados no texto serão separados e guardados como referências da memória.</p>
+        <label class="setting-toggle">
+          <input type="checkbox" :checked="notesStore.autoDetectUrls" @change="updateAutoDetectUrls" />
+          Detectar URLs automaticamente ao salvar
+        </label>
       </div>
 
       <!-- Notifications & Reminders Section -->

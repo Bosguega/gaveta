@@ -191,6 +191,7 @@ export function showToast(message: string, type: 'success' | 'info' | 'error' = 
 export const notesStore = reactive({
   theme: 'dark' as AppTheme,
   quickCaptureOpen: false,
+  autoDetectUrls: true,
   notes: [] as Note[],
   results: [] as SearchResult[],
   /** Indica que existe uma consulta ativa na busca. Distingue "nenhum resultado" de "sem busca". */
