@@ -898,7 +898,10 @@ fn handle_sync_connection(
                                 r#"{"error":"database busy"}"#,
                             ),
                         },
-                        Err(_) => browser_capture_response("400 Bad Request", r#"{"error":"invalid body"}"#),
+                        Err(_) => browser_capture_response(
+                            "400 Bad Request",
+                            r#"{"error":"invalid body"}"#,
+                        ),
                     }
                 }
             } else {
@@ -2330,7 +2333,9 @@ mod tests {
         assert!(preflight
             .to_ascii_lowercase()
             .contains("access-control-allow-private-network: true"));
-        assert!(preflight.to_ascii_lowercase().contains("access-control-allow-headers: authorization, content-type"));
+        assert!(preflight
+            .to_ascii_lowercase()
+            .contains("access-control-allow-headers: authorization, content-type"));
 
         let body = r#"{"client_id":"550e8400-e29b-41d4-a716-446655440000","content":"Resumo da página","source_title":"Artigo de teste","tags":"web, leitura","urls":[{"url":"https://example.com/artigo","title":"Artigo de teste"}]}"#;
         let unauthorized = browser_e2e_post(&addr, "token-android-nao-serve", body);
