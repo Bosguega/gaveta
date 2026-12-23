@@ -11,6 +11,7 @@ import { buildNotesContext, generateAnswer, summarizeResults } from './services/
 import { askWithTools } from './services/toolChat'
 import { isWebSearchRequested } from './utils/webIntent'
 import { getChatConfig, tauriStore } from './services/tauriStore'
+import { reindexNotes } from './services/reindexService'
 import { searchBySimilarity } from './services/similarityService'
 import { detectDuplicates, findRelatedNotes } from './services/relatedNotesService'
 import { createLatestRequestGate } from './utils/latestRequest'
@@ -251,12 +252,22 @@ onMounted(async () => {
         // Mesmo padrão das buscas: se outra ação começar no meio do reload,
         // o resultado antigo é descartado em vez de sobrescrever o mais novo.
         const token = reloadNotesGate.begin()
-        const fresh = await listNotes()
+        let fresh = await listNotes()
         if (!reloadNotesGate.isCurrent(token)) return
+
+        // Capturas do navegador entram sem embedding para o ACK não depender
+        // do llama-server. A interface tenta gerar os vetores pelo serviço local.
+        const browserNotes = fresh.filter(note => note.source === 'browser')
+        if (browserNotes.length) {
+            const result = await reindexNotes(browserNotes)
+            if (result.reindexed > 0) fresh = await listNotes()
+            if (!reloadNotesGate.isCurrent(token)) return
+        }
+
         notesStore.notes = fresh
         const count = typeof event.payload === 'number' ? event.payload : 0
         showToast(
-            count > 0 ? `${count} memória(s) recebida(s) do celular.` : 'Memórias recebidas do celular.',
+            count > 0 ? `${count} nova(s) memória(s) recebida(s).` : 'Novas memórias recebidas.',
             'info',
         )
     })
