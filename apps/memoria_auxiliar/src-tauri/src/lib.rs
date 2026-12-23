@@ -471,7 +471,7 @@ fn insert_note_urls(
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| Utc::now().to_rfc3339());
         conn.execute(
-            "INSERT INTO note_urls (note_id, url, title, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(note_id, url) DO UPDATE SET title = excluded.title",
+            "INSERT INTO note_urls (note_id, url, title, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(note_id, url) DO UPDATE SET title = COALESCE(excluded.title, note_urls.title)",
             params![note_id, url, item.title.as_deref().map(str::trim).filter(|v| !v.is_empty()), created_at],
         )
         .map_err(|error| format!("Nao foi possivel salvar URL da nota: {error}"))?;
@@ -601,8 +601,8 @@ fn insert_browser_capture(
     } else {
         content
     };
-    if content.is_empty() {
-        return Err("A captura precisa de um texto ou titulo".to_string());
+    if content.chars().count() < 3 {
+        return Err("O conteudo precisa ter ao menos 3 caracteres".to_string());
     }
     if content.chars().count() > 5000 {
         return Err("O conteudo excede 5000 caracteres".to_string());
@@ -2010,9 +2010,48 @@ mod tests {
     }
 
     #[test]
+    fn note_backup_roundtrip_keeps_source_and_url_metadata() {
+        let note = Note {
+            id: 7,
+            content: "nota com referência".to_string(),
+            embedding: "[0.1,0.2]".to_string(),
+            tags: "leitura".to_string(),
+            pinned: false,
+            reminder_at: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: None,
+            source: "browser".to_string(),
+            urls: vec![NoteUrl {
+                id: 11,
+                url: "https://example.com/artigo".to_string(),
+                title: Some("Artigo".to_string()),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+            }],
+        };
+        let json = serde_json::to_string(&note).unwrap();
+        let restored: Note = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.source, "browser");
+        assert_eq!(restored.urls.len(), 1);
+        assert_eq!(restored.urls[0].title.as_deref(), Some("Artigo"));
+    }
+
+    #[test]
     fn note_urls_allow_multiple_references_and_deduplicate_per_note() {
         let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch("PRAGMA foreign_keys = ON; CREATE TABLE notes (id INTEGER PRIMARY KEY); CREATE TABLE note_urls (id INTEGER PRIMARY KEY AUTOINCREMENT, note_id INTEGER NOT NULL, url TEXT NOT NULL, title TEXT, created_at TEXT NOT NULL, FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE, UNIQUE(note_id, url));").unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE notes (id INTEGER PRIMARY KEY);
+             CREATE TABLE note_urls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                note_id INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE,
+                UNIQUE(note_id, url)
+             );",
+        )
+        .unwrap();
         conn.execute("INSERT INTO notes (id) VALUES (1)", [])
             .unwrap();
         let urls = vec![
@@ -2029,6 +2068,11 @@ mod tests {
             NoteUrlInput {
                 url: "https://example.com/a".into(),
                 title: Some("Título atualizado".into()),
+                created_at: None,
+            },
+            NoteUrlInput {
+                url: "https://example.com/a".into(),
+                title: None,
                 created_at: None,
             },
         ];
