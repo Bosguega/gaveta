@@ -238,10 +238,24 @@ fn database_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 
 fn ensure_note_metadata_schema(connection: &Connection) -> Result<(), String> {
     // Notas antigas recebem origem manual; nenhum conteúdo ou embedding é reescrito.
-    let _ = connection.execute(
-        "ALTER TABLE notes ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'",
-        [],
-    );
+    let columns = {
+        let mut statement = connection
+            .prepare("PRAGMA table_info(notes)")
+            .map_err(|error| format!("Nao foi possivel inspecionar a tabela de notas: {error}"))?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|error| format!("Nao foi possivel ler colunas das notas: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Nao foi possivel ler colunas das notas: {error}"))?
+    };
+    if !columns.iter().any(|column| column == "source") {
+        connection
+            .execute(
+                "ALTER TABLE notes ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'",
+                [],
+            )
+            .map_err(|error| format!("Nao foi possivel adicionar origem às notas: {error}"))?;
+    }
     connection
         .execute_batch(
             "CREATE TABLE IF NOT EXISTS note_urls (
