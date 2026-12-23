@@ -2,14 +2,19 @@
 import { ref, watch, computed } from 'vue';
 import { notesStore, analyzeClipboardContent, showToast } from '../store/notesStore';
 
-const emit = defineEmits<{
-  save: [content: string, tags?: string, pinned?: boolean, reminder_at?: string | null];
+const props = defineProps<{
+  defaultDetectUrls: boolean;
+  onSave: (content: string, tags?: string, pinned?: boolean, reminder_at?: string | null, detectUrls?: boolean, urlsText?: string) => Promise<boolean>;
 }>();
 
 const content = ref('');
 const tags = ref('');
 const reminder = ref<string | null>(null);
+const urlsText = ref('');
+const detectUrls = ref(props.defaultDetectUrls);
 const error = ref('');
+
+watch(() => props.defaultDetectUrls, value => { detectUrls.value = value; });
 
 // Sync with store editing note
 watch(() => notesStore.editingNote, (note) => {
@@ -17,18 +22,20 @@ watch(() => notesStore.editingNote, (note) => {
     content.value = note.content;
     tags.value = note.tags || '';
     reminder.value = note.reminder_at ? note.reminder_at.slice(0, 16) : null;
+    urlsText.value = (note.urls ?? []).map(item => item.title ? `${item.url} | ${item.title}` : item.url).join('\n');
     error.value = '';
   } else {
     content.value = '';
     tags.value = '';
     reminder.value = null;
+    urlsText.value = '';
     error.value = '';
   }
 }, { immediate: true });
 
 // Track dirty state for guard
-watch([content, tags, reminder], () => {
-  notesStore.formDirtyContent = content.value.trim() || tags.value.trim() || (reminder.value ? 'reminder' : '');
+watch([content, tags, reminder, urlsText], () => {
+  notesStore.formDirtyContent = content.value.trim() || tags.value.trim() || urlsText.value.trim() || (reminder.value ? 'reminder' : '');
 });
 
 // Auto-extracted tags from text (#hashtag)
@@ -71,38 +78,25 @@ function setQuickReminder(preset: 'today18' | 'tomorrow09' | 'in3days') {
   reminder.value = d.toISOString().slice(0, 16);
 }
 
-function validateContent(value: string): string {
-  const trimmed = value.trim();
-  if (!trimmed) {
-    return 'A nota não pode estar vazia.';
-  }
-  if (trimmed.length < 3) {
-    return 'A nota deve ter pelo menos 3 caracteres.';
-  }
-  if (trimmed.length > 5000) {
-    return 'A nota deve ter no máximo 5000 caracteres.';
-  }
-  return '';
-}
 
-function submit() {
+async function submit() {
   const value = content.value.trim();
-  const validationError = validateContent(value);
-  if (validationError) {
-    error.value = validationError;
+  if (!value && !urlsText.value.trim()) {
+    error.value = 'Informe um conteúdo ou pelo menos uma URL.';
     return;
   }
-
-  // Combine manual tags and auto #tags
-  const manualTagList = tags.value.split(',').map(t => t.trim().toLowerCase()).filter(Boolean);
-  const combinedTags = [...new Set([...manualTagList, ...autoTags.value])].join(', ');
-
   const pinned = notesStore.editingNote?.pinned ?? false;
 
-  emit('save', value, combinedTags, pinned, reminder.value);
+  // A normalização e validação ficam centralizadas no serviço de captura.
+  const saved = await props.onSave(value, tags.value, pinned, reminder.value, detectUrls.value, urlsText.value);
+  if (!saved) {
+    error.value = notesStore.error?.message || 'Não foi possível salvar. O conteúdo continua disponível para tentar novamente.';
+    return;
+  }
   content.value = '';
   tags.value = '';
   reminder.value = null;
+  urlsText.value = '';
   error.value = '';
   notesStore.formDirtyContent = '';
 }
@@ -114,6 +108,7 @@ function cancel() {
   content.value = '';
   tags.value = '';
   reminder.value = null;
+  urlsText.value = '';
   error.value = '';
   notesStore.formDirtyContent = '';
 }
@@ -138,6 +133,12 @@ function cancel() {
         :class="{ error: error }"
       />
       <p v-if="error" class="error-message">{{ error }}</p>
+
+      <div class="urls-input-group">
+        <label for="urls-input">URLs associadas (uma por linha; título opcional após |):</label>
+        <textarea id="urls-input" v-model="urlsText" rows="2" placeholder="https://exemplo.com/artigo | Título da página" />
+        <label class="detect-urls-option"><input v-model="detectUrls" type="checkbox" /> Detectar e separar URLs automaticamente do texto</label>
+      </div>
 
       <div class="tags-input-group">
         <label for="tags-input">Tags (separadas por vírgula):</label>
@@ -233,6 +234,35 @@ textarea.error {
   color: var(--error);
   font-size: 0.85rem;
   margin: 0;
+}
+
+.urls-input-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.urls-input-group label {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
+.urls-input-group textarea {
+  width: 100%;
+  background: var(--bg-color, #0f172a);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 0.85rem;
+  resize: vertical;
+}
+
+.detect-urls-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
 .tags-input-group {

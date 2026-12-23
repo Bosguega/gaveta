@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { ChatSession, EmbeddingProfile, Note } from '../types';
+import type { ChatSession, EmbeddingProfile, Note, NoteUrlInput } from '../types';
 
 export async function saveNote(
   content: string,
@@ -7,6 +7,8 @@ export async function saveNote(
   tags = '',
   pinned = false,
   reminder_at: string | null = null,
+  source = 'manual',
+  urls: NoteUrlInput[] = [],
 ): Promise<Note> {
   return invoke<Note>('save_note', {
     content,
@@ -14,6 +16,8 @@ export async function saveNote(
     tags,
     pinned,
     reminderAt: reminder_at,
+    source,
+    urls,
   });
 }
 
@@ -52,6 +56,7 @@ export async function updateNote(
   tags = '',
   pinned = false,
   reminder_at: string | null = null,
+  urls?: NoteUrlInput[],
 ): Promise<void> {
   await invoke('update_note', {
     id,
@@ -60,6 +65,7 @@ export async function updateNote(
     tags,
     pinned,
     reminderAt: reminder_at,
+    ...(urls !== undefined ? { urls } : {}),
   });
 }
 

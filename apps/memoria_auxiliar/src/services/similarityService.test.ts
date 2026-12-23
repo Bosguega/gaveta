@@ -8,6 +8,8 @@ function note(id: number, embedding: string): Note {
     content: `nota ${id}`,
     embedding,
     created_at: '2026-05-05T00:00:00Z',
+    source: 'manual',
+    urls: [],
   };
 }
 

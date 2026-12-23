@@ -27,6 +27,12 @@ function formatDate(dateString: string): string {
   }
 }
 
+function sourceLabel(source?: string): string {
+  if (source === 'android') return 'Android';
+  if (source === 'browser') return 'Navegador';
+  return 'Manual';
+}
+
 function getTagsArray(tagsString?: string): string[] {
   if (!tagsString) return [];
   return tagsString.split(',').map(t => t.trim()).filter(Boolean);
@@ -66,6 +72,7 @@ function formatReminder(dateString: string): { label: string; isPast: boolean } 
         <div class="result-content">
           <div class="result-top">
             <span class="memory-badge">#{{ result.note.id }}</span>
+            <span class="source-badge" :title="`Origem: ${sourceLabel(result.note.source)}`">{{ sourceLabel(result.note.source) }}</span>
             <span v-if="result.score > 0" class="score-badge" title="Similaridade semântica">
               {{ (result.score * 100).toFixed(0) }}%
             </span>
@@ -87,6 +94,13 @@ function formatReminder(dateString: string): { label: string; isPast: boolean } 
 
           <div class="result-body">
             <InteractiveContent :text="result.note.content" />
+          </div>
+
+          <div v-if="result.note.urls?.length" class="note-urls">
+            <span class="urls-label">Referências:</span>
+            <a v-for="item in result.note.urls" :key="item.id" :href="item.url" target="_blank" rel="noopener noreferrer">
+              {{ item.title || item.url }}
+            </a>
           </div>
 
           <div v-if="getTagsArray(result.note.tags).length" class="note-tags">
@@ -196,6 +210,36 @@ function formatReminder(dateString: string): { label: string; isPast: boolean } 
   background: rgba(56, 189, 248, 0.1);
   padding: 2px 8px;
   border-radius: 6px;
+}
+
+.source-badge {
+  font-size: 0.68rem;
+  color: var(--text-secondary);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 7px;
+}
+
+.note-urls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  font-size: 0.78rem;
+}
+
+.urls-label {
+  color: var(--text-secondary);
+}
+
+.note-urls a {
+  color: var(--accent);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.note-urls a:hover {
+  text-decoration: underline;
 }
 
 .score-badge {

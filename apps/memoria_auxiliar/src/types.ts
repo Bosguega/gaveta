@@ -1,5 +1,18 @@
 export type AppTheme = 'dark' | 'oled' | 'cyberpunk' | 'emerald' | 'light';
 
+export interface NoteUrl {
+  id: number;
+  url: string;
+  title?: string | null;
+  created_at: string;
+}
+
+export interface NoteUrlInput {
+  url: string;
+  title?: string | null;
+  created_at?: string;
+}
+
 export interface Note {
   id: number;
   content: string;
@@ -10,6 +23,8 @@ export interface Note {
   reminder_at?: string | null;
   created_at: string;
   updated_at?: string;
+  source: string;
+  urls: NoteUrl[];
 }
 
 export interface SearchResult {

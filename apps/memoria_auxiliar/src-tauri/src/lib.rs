@@ -24,6 +24,29 @@ pub struct Note {
     pub reminder_at: Option<String>,
     pub created_at: String,
     pub updated_at: Option<String>,
+    #[serde(default = "default_note_source")]
+    pub source: String,
+    #[serde(default)]
+    pub urls: Vec<NoteUrl>,
+}
+
+fn default_note_source() -> String {
+    "manual".to_string()
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct NoteUrl {
+    pub id: i64,
+    pub url: String,
+    pub title: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Deserialize)]
+pub struct NoteUrlInput {
+    pub url: String,
+    pub title: Option<String>,
+    pub created_at: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -46,6 +69,7 @@ pub struct ChatSession {
 
 pub const SYNC_PORT_KEY: &str = "sync_port";
 pub const SYNC_TOKEN_KEY: &str = "sync_token";
+pub const BROWSER_CAPTURE_TOKEN_KEY: &str = "browser_capture_token";
 pub const SYNC_DEFAULT_PORT: u16 = 32173;
 /// Tamanho máximo do corpo aceito no POST /memories (lote de textos curtos).
 const SYNC_MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -61,6 +85,21 @@ struct SyncMemoryInput {
 #[derive(Deserialize)]
 struct SyncBatchRequest {
     memories: Option<Vec<SyncMemoryInput>>,
+}
+
+#[derive(Deserialize)]
+struct BrowserCaptureRequest {
+    client_id: Option<String>,
+    content: Option<String>,
+    source_title: Option<String>,
+    tags: Option<String>,
+    urls: Option<Vec<NoteUrlInput>>,
+}
+
+#[derive(Serialize)]
+struct BrowserCaptureResponse {
+    accepted: bool,
+    note_id: i64,
 }
 
 #[derive(Serialize)]
@@ -111,6 +150,14 @@ fn save_config(app: &tauri::AppHandle, config: &HashMap<String, String>) -> Resu
     fs::write(&path, content)
         .map_err(|error| format!("Nao foi possivel salvar config: {error}"))?;
     Ok(())
+}
+
+#[tauri::command]
+fn get_browser_capture_token(app: tauri::AppHandle) -> Result<String, String> {
+    let mut config = load_config(&app);
+    let token = ensure_browser_capture_token(&mut config);
+    save_config(&app, &config)?;
+    Ok(token)
 }
 
 #[tauri::command]
@@ -189,6 +236,43 @@ fn database_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("memoria_auxiliar.sqlite"))
 }
 
+fn ensure_note_metadata_schema(connection: &Connection) -> Result<(), String> {
+    // Notas antigas recebem origem manual; nenhum conteúdo ou embedding é reescrito.
+    let columns = {
+        let mut statement = connection
+            .prepare("PRAGMA table_info(notes)")
+            .map_err(|error| format!("Nao foi possivel inspecionar a tabela de notas: {error}"))?;
+        let rows = statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .map_err(|error| format!("Nao foi possivel ler colunas das notas: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Nao foi possivel ler colunas das notas: {error}"))?
+    };
+    if !columns.iter().any(|column| column == "source") {
+        connection
+            .execute(
+                "ALTER TABLE notes ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'",
+                [],
+            )
+            .map_err(|error| format!("Nao foi possivel adicionar origem às notas: {error}"))?;
+    }
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS note_urls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                note_id INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE,
+                UNIQUE(note_id, url)
+            );
+            CREATE INDEX IF NOT EXISTS idx_note_urls_note_id ON note_urls(note_id);",
+        )
+        .map_err(|error| format!("Nao foi possivel inicializar referencias de notas: {error}"))?;
+    Ok(())
+}
+
 fn open_and_migrate_database(app: &tauri::AppHandle) -> Result<Connection, String> {
     let path = database_path(app)?;
     let connection = Connection::open(path)
@@ -197,6 +281,7 @@ fn open_and_migrate_database(app: &tauri::AppHandle) -> Result<Connection, Strin
     connection
         .execute_batch(
             "
+            PRAGMA foreign_keys = ON;
             CREATE TABLE IF NOT EXISTS notes (
                 id INTEGER PRIMARY KEY,
                 content TEXT NOT NULL,
@@ -205,9 +290,9 @@ fn open_and_migrate_database(app: &tauri::AppHandle) -> Result<Connection, Strin
                 pinned INTEGER DEFAULT 0,
                 reminder_at TEXT,
                 created_at TEXT,
-                updated_at TEXT
+                updated_at TEXT,
+                source TEXT NOT NULL DEFAULT 'manual'
             );
-
             CREATE TABLE IF NOT EXISTS embedding_cache (
                 hash TEXT PRIMARY KEY,
                 embedding TEXT NOT NULL,
@@ -239,6 +324,7 @@ fn open_and_migrate_database(app: &tauri::AppHandle) -> Result<Connection, Strin
         .map_err(|error| format!("Nao foi possivel inicializar o banco: {error}"))?;
 
     // Migrations for existing databases
+    ensure_note_metadata_schema(&connection)?;
     let _ = connection.execute("ALTER TABLE notes ADD COLUMN tags TEXT DEFAULT ''", []);
     let _ = connection.execute("ALTER TABLE notes ADD COLUMN pinned INTEGER DEFAULT 0", []);
     let _ = connection.execute("ALTER TABLE notes ADD COLUMN reminder_at TEXT", []);
@@ -253,6 +339,9 @@ fn open_and_migrate_database(app: &tauri::AppHandle) -> Result<Connection, Strin
         [],
     );
 
+    connection
+        .execute_batch("PRAGMA foreign_keys = ON;")
+        .map_err(|error| format!("Nao foi possivel ativar foreign keys: {error}"))?;
     ensure_embedding_cache_schema(&connection)?;
 
     Ok(connection)
@@ -375,6 +464,53 @@ fn get_embedding_profile(
         .ok())
 }
 
+fn insert_note_urls(
+    conn: &Connection,
+    note_id: i64,
+    urls: &[NoteUrlInput],
+) -> Result<Vec<NoteUrl>, String> {
+    for item in urls {
+        let url = item.url.trim();
+        if url.is_empty() {
+            continue;
+        }
+        if !(url.starts_with("http://") || url.starts_with("https://"))
+            || url.chars().any(char::is_whitespace)
+        {
+            return Err(format!("URL invalida: {url}"));
+        }
+        let created_at = item
+            .created_at
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| Utc::now().to_rfc3339());
+        conn.execute(
+            "INSERT INTO note_urls (note_id, url, title, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(note_id, url) DO UPDATE SET title = COALESCE(excluded.title, note_urls.title)",
+            params![note_id, url, item.title.as_deref().map(str::trim).filter(|v| !v.is_empty()), created_at],
+        )
+        .map_err(|error| format!("Nao foi possivel salvar URL da nota: {error}"))?;
+    }
+    load_note_urls(conn, note_id)
+}
+
+fn load_note_urls(conn: &Connection, note_id: i64) -> Result<Vec<NoteUrl>, String> {
+    let mut statement = conn
+        .prepare("SELECT id, url, title, created_at FROM note_urls WHERE note_id = ?1 ORDER BY id")
+        .map_err(|error| format!("Nao foi possivel preparar URLs da nota: {error}"))?;
+    let rows = statement
+        .query_map(params![note_id], |row| {
+            Ok(NoteUrl {
+                id: row.get(0)?,
+                url: row.get(1)?,
+                title: row.get(2)?,
+                created_at: row.get(3)?,
+            })
+        })
+        .map_err(|error| format!("Nao foi possivel consultar URLs da nota: {error}"))?;
+    rows.collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("Nao foi possivel ler URLs da nota: {error}"))
+}
+
 #[tauri::command]
 fn save_note(
     state: tauri::State<DbState>,
@@ -383,20 +519,26 @@ fn save_note(
     tags: Option<String>,
     pinned: Option<bool>,
     reminder_at: Option<String>,
+    source: Option<String>,
+    urls: Option<Vec<NoteUrlInput>>,
 ) -> Result<Note, String> {
-    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let mut conn = state.0.lock().map_err(|e| e.to_string())?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Nao foi possivel iniciar transacao: {e}"))?;
     let created_at = Utc::now().to_rfc3339();
     let tags_val = tags.unwrap_or_default();
     let pinned_val = if pinned.unwrap_or(false) { 1 } else { 0 };
-
-    conn.execute(
-        "INSERT INTO notes (content, embedding, tags, pinned, reminder_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![content, embedding, tags_val, pinned_val, reminder_at, created_at, created_at],
-    )
-    .map_err(|error| format!("Nao foi possivel salvar a nota: {error}"))?;
-
-    let id = conn.last_insert_rowid();
-
+    let source_val = source
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(default_note_source);
+    tx.execute("INSERT INTO notes (content, embedding, tags, pinned, reminder_at, created_at, updated_at, source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![content, embedding, tags_val, pinned_val, reminder_at, created_at, created_at, source_val])
+        .map_err(|error| format!("Nao foi possivel salvar a nota: {error}"))?;
+    let id = tx.last_insert_rowid();
+    let saved_urls = insert_note_urls(&tx, id, &urls.unwrap_or_default())?;
+    tx.commit()
+        .map_err(|e| format!("Nao foi possivel confirmar nota: {e}"))?;
     Ok(Note {
         id,
         content,
@@ -406,6 +548,8 @@ fn save_note(
         reminder_at,
         created_at: created_at.clone(),
         updated_at: Some(created_at),
+        source: source_val,
+        urls: saved_urls,
     })
 }
 
@@ -438,13 +582,71 @@ fn insert_synced_note(
     }
 
     conn.execute(
-        "INSERT INTO notes (content, embedding, tags, pinned, reminder_at, created_at, updated_at, client_id)
-         VALUES (?1, '[]', ?2, 0, NULL, ?3, ?3, ?4)",
+        "INSERT INTO notes (content, embedding, tags, pinned, reminder_at, created_at, updated_at, client_id, source)
+         VALUES (?1, '[]', ?2, 0, NULL, ?3, ?3, ?4, 'android')",
         params![content, tags, created_at, client_id],
     )
     .map_err(|error| format!("Nao foi possivel salvar memoria sincronizada: {error}"))?;
 
     Ok((conn.last_insert_rowid(), true))
+}
+
+fn insert_browser_capture(
+    conn: &mut Connection,
+    request: BrowserCaptureRequest,
+) -> Result<(i64, bool), String> {
+    let client_id = request.client_id.unwrap_or_default().trim().to_string();
+    if Uuid::parse_str(&client_id).is_err() {
+        return Err("client_id deve ser um UUID valido".to_string());
+    }
+
+    if let Ok(existing) = conn.query_row(
+        "SELECT id FROM notes WHERE client_id = ?1",
+        params![client_id],
+        |row| row.get::<_, i64>(0),
+    ) {
+        return Ok((existing, false));
+    }
+
+    let source_title = request.source_title.unwrap_or_default().trim().to_string();
+    let content = request.content.unwrap_or_default().trim().to_string();
+    let content = if content.is_empty() {
+        source_title.clone()
+    } else {
+        content
+    };
+    if content.chars().count() < 3 {
+        return Err("O conteudo precisa ter ao menos 3 caracteres".to_string());
+    }
+    if content.chars().count() > 5000 {
+        return Err("O conteudo excede 5000 caracteres".to_string());
+    }
+
+    let mut urls = request.urls.unwrap_or_default();
+    if urls.is_empty() {
+        return Err("A captura precisa conter ao menos uma URL".to_string());
+    }
+    if urls.len() == 1
+        && urls[0].title.as_deref().unwrap_or("").trim().is_empty()
+        && !source_title.is_empty()
+    {
+        urls[0].title = Some(source_title);
+    }
+
+    let tags = request.tags.unwrap_or_default().trim().to_string();
+    let created_at = Utc::now().to_rfc3339();
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Nao foi possivel iniciar captura: {e}"))?;
+    tx.execute(
+        "INSERT INTO notes (content, embedding, tags, pinned, reminder_at, created_at, updated_at, client_id, source) VALUES (?1, '[]', ?2, 0, NULL, ?3, ?3, ?4, 'browser')",
+        params![content, tags, created_at, client_id],
+    ).map_err(|error| format!("Nao foi possivel salvar captura do navegador: {error}"))?;
+    let note_id = tx.last_insert_rowid();
+    insert_note_urls(&tx, note_id, &urls)?;
+    tx.commit()
+        .map_err(|e| format!("Nao foi possivel confirmar captura: {e}"))?;
+    Ok((note_id, true))
 }
 
 /// Valida e persiste um lote já desserializado. Itens inválidos (client_id
@@ -486,6 +688,18 @@ fn handle_sync_batch(
     (accepted, inserted)
 }
 
+/// Credencial independente da sincronização Android, usada apenas pelo endpoint local do navegador.
+fn ensure_browser_capture_token(config: &mut HashMap<String, String>) -> String {
+    if let Some(token) = config.get(BROWSER_CAPTURE_TOKEN_KEY) {
+        if !token.trim().is_empty() {
+            return token.clone();
+        }
+    }
+    let token = Uuid::new_v4().simple().to_string();
+    config.insert(BROWSER_CAPTURE_TOKEN_KEY.to_string(), token.clone());
+    token
+}
+
 /// Token de sincronização: usa o configurado (sync_token) ou gera um UUID v4
 /// criptograficamente aleatório na primeira execução e persiste. O token é
 /// enviado em HTTP puro: use a sincronização somente em uma rede local confiável.
@@ -507,6 +721,14 @@ fn sync_port_for(config: &HashMap<String, String>) -> u16 {
         .get(SYNC_PORT_KEY)
         .and_then(|value| value.trim().parse::<u16>().ok())
         .unwrap_or(SYNC_DEFAULT_PORT)
+}
+
+fn browser_capture_response(status: &str, body: &str) -> Vec<u8> {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Max-Age: 600\r\nVary: Origin\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(), body
+    )
+    .into_bytes()
 }
 
 fn sync_response(status: &str, body: &str) -> Vec<u8> {
@@ -627,10 +849,16 @@ pub const SYNC_UPDATED_EVENT: &str = "memories-updated";
 /// Em produção é o `app.emit`; em testes, um contador observável.
 pub type SyncNotifier = Arc<dyn Fn(usize) + Send + Sync>;
 
+fn is_loopback_peer(peer_addr: &std::net::SocketAddr) -> bool {
+    peer_addr.ip().is_loopback()
+}
+
 fn handle_sync_connection(
     mut stream: std::net::TcpStream,
+    peer_addr: std::net::SocketAddr,
     db: &Arc<Mutex<Connection>>,
     token: &str,
+    browser_token: &str,
     notify_new_notes: &SyncNotifier,
 ) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
@@ -639,47 +867,89 @@ fn handle_sync_connection(
             let mut parts = request_line.split_whitespace();
             let method = parts.next().unwrap_or_default();
             let path = parts.next().unwrap_or_default();
-            // Token no header Authorization: Bearer <token>. Resposta 401
-            // genérica para não vazar se o token existe ou não.
-            let authorized = headers
+            let authorization = headers
                 .get("authorization")
                 .and_then(|value| value.strip_prefix("Bearer "))
-                .map(|value| value.trim() == token)
-                .unwrap_or(false);
-            if !authorized {
-                sync_response("401 Unauthorized", r#"{"error":"unauthorized"}"#)
-            } else if method == "GET" && path == "/health" {
-                // Barato e sem superfície extra: serve ao "testar conexão"
-                // manual e à futura detecção de PC na rede. Exige o token.
-                sync_response("200 OK", r#"{"ok":true}"#)
-            } else if method == "POST" && path == "/memories" {
-                let items: Option<Vec<SyncMemoryInput>> =
-                    serde_json::from_slice::<SyncBatchRequest>(&body)
-                        .ok()
-                        .and_then(|req| req.memories);
-                match items {
-                    Some(items) => match db.lock() {
-                        Ok(conn) => {
-                            let (accepted, inserted) = handle_sync_batch(&conn, items);
-                            // Evento só quando houve inserção real: reenvios
-                            // idempotentes já estão na lista e não mudam nada.
-                            // Chamado após o commit, antes do ACK — a resposta
-                            // nunca mente sobre a persistência.
-                            if inserted > 0 {
-                                notify_new_notes(inserted);
-                            }
-                            let body = serde_json::to_string(&SyncBatchResponse { accepted })
-                                .unwrap_or_else(|_| r#"{"accepted":[]}"#.to_string());
-                            sync_response("200 OK", &body)
-                        }
-                        Err(_) => {
-                            sync_response("503 Service Unavailable", r#"{"error":"database busy"}"#)
-                        }
-                    },
-                    None => sync_response("400 Bad Request", r#"{"error":"invalid body"}"#),
+                .map(str::trim)
+                .unwrap_or_default();
+
+            if path == "/capture" {
+                if !is_loopback_peer(&peer_addr) {
+                    browser_capture_response("403 Forbidden", r#"{"error":"loopback only"}"#)
+                } else if method == "OPTIONS" {
+                    browser_capture_response("204 No Content", "")
+                } else if method != "POST" {
+                    browser_capture_response(
+                        "405 Method Not Allowed",
+                        r#"{"error":"method not allowed"}"#,
+                    )
+                } else if authorization != browser_token {
+                    browser_capture_response("401 Unauthorized", r#"{"error":"unauthorized"}"#)
+                } else {
+                    match serde_json::from_slice::<BrowserCaptureRequest>(&body) {
+                        Ok(request) => match db.lock() {
+                            Ok(mut conn) => match insert_browser_capture(&mut conn, request) {
+                                Ok((note_id, inserted)) => {
+                                    if inserted {
+                                        notify_new_notes(1);
+                                    }
+                                    let body = serde_json::to_string(&BrowserCaptureResponse {
+                                        accepted: true,
+                                        note_id,
+                                    })
+                                    .unwrap_or_else(|_| {
+                                        r#"{"accepted":false,"note_id":0}"#.to_string()
+                                    });
+                                    browser_capture_response("200 OK", &body)
+                                }
+                                Err(error) => {
+                                    let body = serde_json::json!({ "error": error }).to_string();
+                                    browser_capture_response("400 Bad Request", &body)
+                                }
+                            },
+                            Err(_) => browser_capture_response(
+                                "503 Service Unavailable",
+                                r#"{"error":"database busy"}"#,
+                            ),
+                        },
+                        Err(_) => browser_capture_response(
+                            "400 Bad Request",
+                            r#"{"error":"invalid body"}"#,
+                        ),
+                    }
                 }
             } else {
-                sync_response("404 Not Found", r#"{"error":"not found"}"#)
+                let authorized = authorization == token;
+                if !authorized {
+                    sync_response("401 Unauthorized", r#"{"error":"unauthorized"}"#)
+                } else if method == "GET" && path == "/health" {
+                    sync_response("200 OK", r#"{"ok":true}"#)
+                } else if method == "POST" && path == "/memories" {
+                    let items: Option<Vec<SyncMemoryInput>> =
+                        serde_json::from_slice::<SyncBatchRequest>(&body)
+                            .ok()
+                            .and_then(|req| req.memories);
+                    match items {
+                        Some(items) => match db.lock() {
+                            Ok(conn) => {
+                                let (accepted, inserted) = handle_sync_batch(&conn, items);
+                                if inserted > 0 {
+                                    notify_new_notes(inserted);
+                                }
+                                let body = serde_json::to_string(&SyncBatchResponse { accepted })
+                                    .unwrap_or_else(|_| r#"{"accepted":[]}"#.to_string());
+                                sync_response("200 OK", &body)
+                            }
+                            Err(_) => sync_response(
+                                "503 Service Unavailable",
+                                r#"{"error":"database busy"}"#,
+                            ),
+                        },
+                        None => sync_response("400 Bad Request", r#"{"error":"invalid body"}"#),
+                    }
+                } else {
+                    sync_response("404 Not Found", r#"{"error":"not found"}"#)
+                }
             }
         }
         None => sync_response("400 Bad Request", r#"{"error":"invalid request"}"#),
@@ -701,7 +971,13 @@ fn handle_sync_connection(
 /// AppHandle é Send + Sync por desenho do Tauri (padrão já usado no monorepo:
 /// comfyui-scanner e midi_mp3_converter emitem de threads de trabalho).
 /// Limitação consciente: sync funciona com o app desktop aberto.
-fn spawn_sync_server(db: Arc<Mutex<Connection>>, port: u16, token: String, app: AppHandle) {
+fn spawn_sync_server(
+    db: Arc<Mutex<Connection>>,
+    port: u16,
+    token: String,
+    browser_token: String,
+    app: AppHandle,
+) {
     thread::spawn(move || {
         let listener = match bind_sync_listener(port) {
             Ok(listener) => listener,
@@ -714,7 +990,7 @@ fn spawn_sync_server(db: Arc<Mutex<Connection>>, port: u16, token: String, app: 
         let notify: SyncNotifier = Arc::new(move |inserted: usize| {
             let _ = app.emit(SYNC_UPDATED_EVENT, inserted);
         });
-        serve_sync_connections(listener, &db, &token, &notify);
+        serve_sync_connections(listener, &db, &token, &browser_token, &notify);
     });
 }
 
@@ -726,11 +1002,24 @@ fn serve_sync_connections(
     listener: TcpListener,
     db: &Arc<Mutex<Connection>>,
     token: &str,
+    browser_token: &str,
     notify_new_notes: &SyncNotifier,
 ) {
     for stream in listener.incoming() {
         match stream {
-            Ok(stream) => handle_sync_connection(stream, db, token, notify_new_notes),
+            Ok(stream) => {
+                let peer_addr = stream
+                    .peer_addr()
+                    .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
+                handle_sync_connection(
+                    stream,
+                    peer_addr,
+                    db,
+                    token,
+                    browser_token,
+                    notify_new_notes,
+                );
+            }
             Err(error) => eprintln!("[sync] erro de conexao: {error}"),
         }
     }
@@ -741,9 +1030,8 @@ fn list_notes(state: tauri::State<DbState>) -> Result<Vec<Note>, String> {
     let conn = state.0.lock().map_err(|e| e.to_string())?;
     let mut statement = conn
         .prepare(
-            "SELECT id, content, embedding, COALESCE(tags, ''), COALESCE(pinned, 0), reminder_at, created_at, updated_at 
-             FROM notes 
-             ORDER BY pinned DESC, id DESC",
+            "SELECT id, content, embedding, COALESCE(tags, ''), COALESCE(pinned, 0), reminder_at, created_at, updated_at, COALESCE(source, 'manual')
+             FROM notes ORDER BY pinned DESC, id DESC",
         )
         .map_err(|error| format!("Nao foi possivel preparar consulta: {error}"))?;
 
@@ -759,32 +1047,36 @@ fn list_notes(state: tauri::State<DbState>) -> Result<Vec<Note>, String> {
                 reminder_at: row.get(5)?,
                 created_at: row.get(6)?,
                 updated_at: row.get(7)?,
+                source: row.get(8)?,
+                urls: Vec::new(),
             })
         })
         .map_err(|error| format!("Nao foi possivel listar notas: {error}"))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("Nao foi possivel ler notas: {error}"))?;
 
+    let mut notes = notes;
+    for note in &mut notes {
+        note.urls = load_note_urls(&conn, note.id)?;
+    }
     Ok(notes)
 }
 
-#[tauri::command]
-fn search_notes_text(
-    state: tauri::State<DbState>,
-    query: String,
-    limit: Option<usize>,
+fn search_notes_text_in_db(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
 ) -> Result<Vec<Note>, String> {
-    let conn = state.0.lock().map_err(|e| e.to_string())?;
     let search_pattern = format!("%{}%", query.trim().to_lowercase());
-    let max_results = limit.unwrap_or(20) as i64;
+    let max_results = limit as i64;
 
     let mut statement = conn
         .prepare(
-            "SELECT id, content, embedding, COALESCE(tags, ''), COALESCE(pinned, 0), reminder_at, created_at, updated_at 
-             FROM notes 
-             WHERE LOWER(content) LIKE ?1 OR LOWER(tags) LIKE ?1 
-             ORDER BY pinned DESC, id DESC 
-             LIMIT ?2",
+            "SELECT n.id, n.content, n.embedding, COALESCE(n.tags, ''), COALESCE(n.pinned, 0), n.reminder_at, n.created_at, n.updated_at, COALESCE(n.source, 'manual')
+             FROM notes n
+             WHERE LOWER(n.content) LIKE ?1 OR LOWER(n.tags) LIKE ?1
+                OR EXISTS (SELECT 1 FROM note_urls u WHERE u.note_id = n.id AND (LOWER(u.url) LIKE ?1 OR LOWER(COALESCE(u.title, '')) LIKE ?1))
+             ORDER BY n.pinned DESC, n.id DESC LIMIT ?2",
         )
         .map_err(|error| format!("Nao foi possivel preparar busca por texto: {error}"))?;
 
@@ -800,15 +1092,30 @@ fn search_notes_text(
                 reminder_at: row.get(5)?,
                 created_at: row.get(6)?,
                 updated_at: row.get(7)?,
+                source: row.get(8)?,
+                urls: Vec::new(),
             })
         })
         .map_err(|error| format!("Nao foi possivel executar busca por texto: {error}"))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| format!("Nao foi possivel ler resultados: {error}"))?;
 
+    let mut notes = notes;
+    for note in &mut notes {
+        note.urls = load_note_urls(conn, note.id)?;
+    }
     Ok(notes)
 }
 
+#[tauri::command]
+fn search_notes_text(
+    state: tauri::State<DbState>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<Note>, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    search_notes_text_in_db(&conn, &query, limit.unwrap_or(20))
+}
 /// Remove a entrada de cache de uma nota excluída, mas apenas quando ela não é
 /// mais referenciada por nenhuma nota existente.
 ///
@@ -882,17 +1189,26 @@ fn update_note(
     tags: Option<String>,
     pinned: Option<bool>,
     reminder_at: Option<String>,
+    urls: Option<Vec<NoteUrlInput>>,
 ) -> Result<(), String> {
-    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let mut conn = state.0.lock().map_err(|e| e.to_string())?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Nao foi possivel iniciar transacao: {e}"))?;
     let updated_at = Utc::now().to_rfc3339();
     let tags_val = tags.unwrap_or_default();
     let pinned_val = if pinned.unwrap_or(false) { 1 } else { 0 };
 
-    conn.execute(
-        "UPDATE notes SET content = ?1, embedding = ?2, tags = ?3, pinned = ?4, reminder_at = ?5, updated_at = ?6 WHERE id = ?7",
-        params![content, embedding, tags_val, pinned_val, reminder_at, updated_at, id],
-    )
-    .map_err(|error| format!("Nao foi possivel atualizar a nota: {error}"))?;
+    tx.execute("UPDATE notes SET content = ?1, embedding = ?2, tags = ?3, pinned = ?4, reminder_at = ?5, updated_at = ?6 WHERE id = ?7",
+        params![content, embedding, tags_val, pinned_val, reminder_at, updated_at, id])
+        .map_err(|error| format!("Nao foi possivel atualizar a nota: {error}"))?;
+    if let Some(urls) = urls {
+        tx.execute("DELETE FROM note_urls WHERE note_id = ?1", params![id])
+            .map_err(|e| format!("Nao foi possivel substituir URLs da nota: {e}"))?;
+        insert_note_urls(&tx, id, &urls)?;
+    }
+    tx.commit()
+        .map_err(|e| format!("Nao foi possivel confirmar atualizacao: {e}"))?;
     Ok(())
 }
 
@@ -938,7 +1254,10 @@ fn import_notes_json(state: tauri::State<DbState>, json_data: String) -> Result<
     let notes: Vec<Note> = serde_json::from_str(&json_data)
         .map_err(|error| format!("JSON de importação inválido: {error}"))?;
 
-    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let mut conn = state.0.lock().map_err(|e| e.to_string())?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Nao foi possivel iniciar importacao: {e}"))?;
     let mut imported = 0;
 
     for note in notes {
@@ -950,15 +1269,25 @@ fn import_notes_json(state: tauri::State<DbState>, json_data: String) -> Result<
         let updated_at = note.updated_at.unwrap_or_else(|| created_at.clone());
         let pinned_val = if note.pinned { 1 } else { 0 };
 
-        let res = conn.execute(
-            "INSERT INTO notes (content, embedding, tags, pinned, reminder_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![note.content, note.embedding, note.tags, pinned_val, note.reminder_at, created_at, updated_at],
-        );
-        if res.is_ok() {
-            imported += 1;
-        }
+        tx.execute(
+            "INSERT INTO notes (content, embedding, tags, pinned, reminder_at, created_at, updated_at, source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![note.content, note.embedding, note.tags, pinned_val, note.reminder_at, created_at, updated_at, if note.source.trim().is_empty() { "manual" } else { &note.source }],
+        ).map_err(|error| format!("Nao foi possivel importar nota: {error}"))?;
+        let id = tx.last_insert_rowid();
+        let url_inputs = note
+            .urls
+            .iter()
+            .map(|item| NoteUrlInput {
+                url: item.url.clone(),
+                title: item.title.clone(),
+                created_at: Some(item.created_at.clone()),
+            })
+            .collect::<Vec<_>>();
+        insert_note_urls(&tx, id, &url_inputs)?;
+        imported += 1;
     }
-
+    tx.commit()
+        .map_err(|e| format!("Nao foi possivel confirmar importacao: {e}"))?;
     Ok(imported)
 }
 
@@ -1372,9 +1701,10 @@ pub fn run() {
             // (ou o configurado via sync_token) e porta via sync_port.
             let mut config = load_config(app.handle());
             let token = ensure_sync_token(&mut config);
+            let browser_token = ensure_browser_capture_token(&mut config);
             let port = sync_port_for(&config);
             if save_config(app.handle(), &config).is_ok() {
-                spawn_sync_server(db, port, token, app.handle().clone());
+                spawn_sync_server(db, port, token, browser_token, app.handle().clone());
             } else {
                 eprintln!("[sync] nao foi possivel persistir o token; servidor nao iniciado");
             }
@@ -1402,6 +1732,7 @@ pub fn run() {
             delete_chat_session,
             clear_chat_history,
             get_config,
+            get_browser_capture_token,
             set_config,
             remove_config,
             ensure_mcp_config
@@ -1523,6 +1854,7 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "
+            PRAGMA foreign_keys = ON;
             CREATE TABLE notes (id INTEGER PRIMARY KEY, content TEXT NOT NULL, embedding TEXT NOT NULL);
             CREATE TABLE embedding_cache (hash TEXT PRIMARY KEY, embedding TEXT NOT NULL);
             ",
@@ -1616,9 +1948,19 @@ mod tests {
                 reminder_at TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT,
-                client_id TEXT
+                client_id TEXT,
+                source TEXT NOT NULL DEFAULT 'manual'
             );
             CREATE UNIQUE INDEX idx_notes_client_id ON notes(client_id);
+            CREATE TABLE note_urls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                note_id INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE,
+                UNIQUE(note_id, url)
+            );
             ",
         )
         .unwrap();
@@ -1637,6 +1979,172 @@ mod tests {
             tags: Some("celular".to_string()),
             created_at: Some("2026-10-06T12:00:00Z".to_string()),
         }
+    }
+
+    #[test]
+    fn note_metadata_migration_preserves_legacy_content_and_embeddings() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE notes (
+                id INTEGER PRIMARY KEY,
+                content TEXT NOT NULL,
+                embedding TEXT NOT NULL,
+                tags TEXT DEFAULT '',
+                pinned INTEGER DEFAULT 0,
+                reminder_at TEXT,
+                created_at TEXT,
+                updated_at TEXT
+             );
+             INSERT INTO notes (id, content, embedding, created_at)
+             VALUES (1, 'nota antiga', '[0.1,0.2]', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+
+        ensure_note_metadata_schema(&conn).unwrap();
+
+        let (source, embedding): (String, String) = conn
+            .query_row(
+                "SELECT source, embedding FROM notes WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(source, "manual");
+        assert_eq!(embedding, "[0.1,0.2]");
+
+        conn.execute(
+            "INSERT INTO note_urls (note_id, url, created_at) VALUES (1, 'https://example.com', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM notes WHERE id = 1", []).unwrap();
+        let remaining_urls: i64 = conn
+            .query_row("SELECT COUNT(*) FROM note_urls", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining_urls, 0);
+    }
+
+    #[test]
+    fn legacy_note_backup_defaults_to_manual_source_and_no_urls() {
+        let json = r#"{"id":1,"content":"nota antiga","embedding":"[]","tags":"","pinned":false,"reminder_at":null,"created_at":"2026-01-01T00:00:00Z","updated_at":null}"#;
+        let note: Note = serde_json::from_str(json).unwrap();
+        assert_eq!(note.source, "manual");
+        assert!(note.urls.is_empty());
+    }
+
+    #[test]
+    fn text_search_matches_url_and_title_and_returns_references() {
+        let conn = sync_test_connection();
+        conn.execute(
+            "INSERT INTO notes (id, content, embedding, tags, created_at, source) VALUES (1, 'Anotação salva', '[]', '', '2026-01-01T00:00:00Z', 'browser')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO note_urls (note_id, url, title, created_at) VALUES (1, 'https://example.com/deep-learning', 'Deep Learning', '2026-01-01T00:00:00Z')",
+            [],
+        ).unwrap();
+
+        let by_title = search_notes_text_in_db(&conn, "deep learning", 10).unwrap();
+        let by_url = search_notes_text_in_db(&conn, "example.com", 10).unwrap();
+        assert_eq!(by_title.len(), 1);
+        assert_eq!(by_url.len(), 1);
+        assert_eq!(by_title[0].source, "browser");
+        assert_eq!(by_title[0].urls[0].title.as_deref(), Some("Deep Learning"));
+    }
+
+    #[test]
+    fn note_backup_roundtrip_keeps_source_and_url_metadata() {
+        let note = Note {
+            id: 7,
+            content: "nota com referência".to_string(),
+            embedding: "[0.1,0.2]".to_string(),
+            tags: "leitura".to_string(),
+            pinned: false,
+            reminder_at: None,
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: None,
+            source: "browser".to_string(),
+            urls: vec![NoteUrl {
+                id: 11,
+                url: "https://example.com/artigo".to_string(),
+                title: Some("Artigo".to_string()),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+            }],
+        };
+        let json = serde_json::to_string(&note).unwrap();
+        let restored: Note = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.source, "browser");
+        assert_eq!(restored.urls.len(), 1);
+        assert_eq!(restored.urls[0].title.as_deref(), Some("Artigo"));
+    }
+
+    #[test]
+    fn note_urls_allow_multiple_references_and_deduplicate_per_note() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE notes (id INTEGER PRIMARY KEY);
+             CREATE TABLE note_urls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                note_id INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE,
+                UNIQUE(note_id, url)
+             );",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO notes (id) VALUES (1)", [])
+            .unwrap();
+        let urls = vec![
+            NoteUrlInput {
+                url: "https://example.com/a".into(),
+                title: Some("Primeiro título".into()),
+                created_at: None,
+            },
+            NoteUrlInput {
+                url: "https://example.com/b".into(),
+                title: None,
+                created_at: None,
+            },
+            NoteUrlInput {
+                url: "https://example.com/a".into(),
+                title: Some("Título atualizado".into()),
+                created_at: None,
+            },
+            NoteUrlInput {
+                url: "https://example.com/a".into(),
+                title: None,
+                created_at: None,
+            },
+        ];
+        let saved = insert_note_urls(&conn, 1, &urls).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].title.as_deref(), Some("Título atualizado"));
+    }
+
+    #[test]
+    fn android_sync_marks_source_without_changing_idempotency() {
+        let conn = sync_test_connection();
+        let (id, inserted) = insert_synced_note(
+            &conn,
+            "android-source",
+            "texto",
+            "celular",
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
+        assert!(inserted);
+        let source: String = conn
+            .query_row(
+                "SELECT source FROM notes WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(source, "android");
     }
 
     #[test]
@@ -1746,6 +2254,16 @@ mod tests {
     }
 
     #[test]
+    fn browser_capture_token_is_separate_and_persistent() {
+        let mut config = HashMap::new();
+        let android = ensure_sync_token(&mut config);
+        let browser = ensure_browser_capture_token(&mut config);
+        assert_ne!(android, browser);
+        assert_eq!(browser.len(), 32);
+        assert_eq!(ensure_browser_capture_token(&mut config), browser);
+    }
+
+    #[test]
     fn sync_response_has_matching_content_length() {
         let bytes = sync_response("200 OK", r#"{"accepted":[]}"#);
         let text = String::from_utf8(bytes).unwrap();
@@ -1778,7 +2296,10 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let thread_db = db.clone();
         let thread_token = token.clone();
-        thread::spawn(move || serve_sync_connections(listener, &thread_db, &thread_token, &notify));
+        let browser_token = "token-browser-teste".to_string();
+        thread::spawn(move || {
+            serve_sync_connections(listener, &thread_db, &thread_token, &browser_token, &notify)
+        });
         (addr, db, token)
     }
 
@@ -1789,6 +2310,29 @@ mod tests {
             "POST /memories HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
         );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        String::from_utf8(response).unwrap()
+    }
+
+    fn browser_e2e_post(addr: &std::net::SocketAddr, token: &str, body: &str) -> String {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        let request = format!(
+            "POST /capture HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://test\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        String::from_utf8(response).unwrap()
+    }
+
+    fn browser_e2e_options(addr: &std::net::SocketAddr) -> String {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(addr).unwrap();
+        let request = "OPTIONS /capture HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://test\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization,content-type\r\nAccess-Control-Request-Private-Network: true\r\nConnection: close\r\n\r\n";
         stream.write_all(request.as_bytes()).unwrap();
         let mut response = Vec::new();
         stream.read_to_end(&mut response).unwrap();
@@ -1807,6 +2351,78 @@ mod tests {
         let mut response = Vec::new();
         stream.read_to_end(&mut response).unwrap();
         String::from_utf8(response).unwrap()
+    }
+
+    #[test]
+    fn browser_capture_accepts_only_loopback_peers() {
+        let local = std::net::SocketAddr::from(([127, 0, 0, 1], 32173));
+        let lan = std::net::SocketAddr::from(([192, 168, 1, 20], 32173));
+        let ipv6_local = std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], 32173));
+        assert!(is_loopback_peer(&local));
+        assert!(is_loopback_peer(&ipv6_local));
+        assert!(!is_loopback_peer(&lan));
+    }
+
+    #[test]
+    fn browser_capture_preflight_and_idempotent_post_work_with_separate_token() {
+        let (addr, db, android_token) = sync_e2e_server();
+        let preflight = browser_e2e_options(&addr);
+        assert!(preflight.starts_with("HTTP/1.1 204"));
+        assert!(preflight
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin: *"));
+        assert!(preflight
+            .to_ascii_lowercase()
+            .contains("access-control-allow-private-network: true"));
+        assert!(preflight
+            .to_ascii_lowercase()
+            .contains("access-control-allow-headers: authorization, content-type"));
+
+        let body = r#"{"client_id":"550e8400-e29b-41d4-a716-446655440000","content":"Resumo da página","source_title":"Artigo de teste","tags":"web, leitura","urls":[{"url":"https://example.com/artigo","title":"Artigo de teste"}]}"#;
+        let unauthorized = browser_e2e_post(&addr, &android_token, body);
+        assert!(unauthorized.starts_with("HTTP/1.1 401"));
+
+        let browser_token_cannot_sync =
+            sync_e2e_post(&addr, "token-browser-teste", r#"{"memories":[]}"#);
+        assert!(browser_token_cannot_sync.starts_with("HTTP/1.1 401"));
+
+        let response = browser_e2e_post(&addr, "token-browser-teste", body);
+        assert!(response.starts_with("HTTP/1.1 200"));
+        assert!(response
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin: *"));
+        let response_body = response.split("\r\n\r\n").nth(1).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(response_body).unwrap();
+        assert_eq!(parsed["accepted"], true);
+        assert_eq!(parsed["note_id"], 1);
+
+        {
+            let conn = db.lock().unwrap();
+            let (content, source): (String, String) = conn
+                .query_row(
+                    "SELECT content, source FROM notes WHERE id = 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(content, "Resumo da página");
+            assert_eq!(source, "browser");
+            let url_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM note_urls WHERE note_id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(url_count, 1);
+        }
+
+        let retry = browser_e2e_post(&addr, "token-browser-teste", body);
+        assert!(retry.starts_with("HTTP/1.1 200"));
+        let retry_body = retry.split("\r\n\r\n").nth(1).unwrap();
+        let retry_parsed: serde_json::Value = serde_json::from_str(retry_body).unwrap();
+        assert_eq!(retry_parsed["note_id"], 1);
+        assert_eq!(sync_note_count(&db.lock().unwrap()), 1);
     }
 
     #[test]

@@ -10,6 +10,8 @@ function note(id: number, tags?: string, embedding = '[1,0]'): Note {
     embedding,
     tags,
     created_at: '2026-05-05T00:00:00Z',
+    source: 'manual',
+    urls: [],
   };
 }
 

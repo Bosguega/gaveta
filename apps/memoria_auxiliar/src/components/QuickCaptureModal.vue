@@ -1,17 +1,24 @@
 <script setup lang="ts">
-import { ref, onMounted, nextTick } from 'vue';
+import { ref, onMounted, nextTick, watch } from 'vue';
 import { notesStore, analyzeClipboardContent, showToast } from '../store/notesStore';
 
-const emit = defineEmits<{
-  save: [content: string, tags?: string, pinned?: boolean, reminder_at?: string | null];
-  close: [];
+const props = defineProps<{
+  defaultDetectUrls: boolean;
+  onSave: (content: string, tags?: string, pinned?: boolean, reminder_at?: string | null, detectUrls?: boolean, urlsText?: string) => Promise<boolean>;
 }>();
+const emit = defineEmits<{ close: [] }>();
 
 const inputRef = ref<HTMLTextAreaElement | null>(null);
 const content = ref('');
 const tags = ref('');
 const reminder = ref<string | null>(null);
 const isPinned = ref(false);
+const urlsText = ref('');
+const detectUrls = ref(props.defaultDetectUrls);
+const saveError = ref('');
+const isSaving = ref(false);
+
+watch(() => props.defaultDetectUrls, value => { detectUrls.value = value; });
 
 onMounted(async () => {
   await nextTick();
@@ -57,12 +64,20 @@ function setQuickReminder(preset: 'today18' | 'tomorrow09' | 'in3days') {
   reminder.value = d.toISOString().slice(0, 16);
 }
 
-function submit() {
+async function submit() {
   const value = content.value.trim();
-  if (!value) return;
+  if (!value && !urlsText.value.trim()) return;
+  if (isSaving.value) return;
 
-  emit('save', value, tags.value, isPinned.value, reminder.value);
-  handleClose();
+  isSaving.value = true;
+  saveError.value = '';
+  try {
+    const saved = await props.onSave(value, tags.value, isPinned.value, reminder.value, detectUrls.value, urlsText.value);
+    if (saved) handleClose();
+    else saveError.value = notesStore.error?.message || 'Não foi possível salvar. O texto foi mantido para uma nova tentativa.';
+  } finally {
+    isSaving.value = false;
+  }
 }
 
 function handleKeydown(e: KeyboardEvent) {
@@ -99,6 +114,13 @@ function handleKeydown(e: KeyboardEvent) {
         class="qc-input"
       />
 
+      <div class="qc-urls-group">
+        <label for="qc-urls">URLs associadas (uma por linha; título opcional após |)</label>
+        <textarea id="qc-urls" v-model="urlsText" rows="2" placeholder="https://exemplo.com/artigo | Título da página" />
+        <label class="qc-detect-option"><input v-model="detectUrls" type="checkbox" /> Detectar e separar URLs do texto automaticamente</label>
+      </div>
+      <p v-if="saveError" class="qc-error">{{ saveError }}</p>
+
       <div class="qc-meta-bar">
         <div class="qc-tags-group">
           <span>🏷️</span>
@@ -133,8 +155,8 @@ function handleKeydown(e: KeyboardEvent) {
         <div class="qc-hint">
           <kbd>Ctrl + Enter</kbd> Salvar • <kbd>Esc</kbd> Fechar
         </div>
-        <button class="qc-submit-btn" :disabled="!content.trim()" @click="submit">
-          Salvar Memória
+        <button class="qc-submit-btn" :disabled="(!content.trim() && !urlsText.trim()) || isSaving" @click="submit">
+          {{ isSaving ? 'Salvando...' : 'Salvar Memória' }}
         </button>
       </div>
     </div>
@@ -232,6 +254,41 @@ function handleKeydown(e: KeyboardEvent) {
 
 .qc-input:focus {
   border-color: var(--accent);
+}
+
+ .qc-urls-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.qc-urls-group label {
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+}
+
+.qc-urls-group textarea {
+  width: 100%;
+  resize: vertical;
+  background: var(--bg-color, #0f172a);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 0.8rem;
+}
+
+.qc-detect-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.qc-error {
+  margin: 0;
+  color: #ef4444;
+  font-size: 0.8rem;
 }
 
 .qc-meta-bar {

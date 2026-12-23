@@ -15,6 +15,8 @@ function note(id: number, embedding: string): Note {
     pinned: false,
     reminder_at: null,
     created_at: '2026-05-05T00:00:00Z',
+    source: 'manual',
+    urls: [],
   };
 }
 
