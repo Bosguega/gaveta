@@ -43,7 +43,11 @@ pub struct NoteUrl {
 }
 
 #[derive(Deserialize)]
-pub struct NoteUrlInput { pub url: String, pub title: Option<String>, pub created_at: Option<String> }
+pub struct NoteUrlInput {
+    pub url: String,
+    pub title: Option<String>,
+    pub created_at: Option<String>,
+}
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct ChatSession {
