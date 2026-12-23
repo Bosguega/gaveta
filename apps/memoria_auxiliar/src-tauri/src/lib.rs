@@ -1675,6 +1675,38 @@ mod tests {
     }
 
     #[test]
+    fn legacy_note_backup_defaults_to_manual_source_and_no_urls() {
+        let json = r#"{"id":1,"content":"nota antiga","embedding":"[]","tags":"","pinned":false,"reminder_at":null,"created_at":"2026-01-01T00:00:00Z","updated_at":null}"#;
+        let note: Note = serde_json::from_str(json).unwrap();
+        assert_eq!(note.source, "manual");
+        assert!(note.urls.is_empty());
+    }
+
+    #[test]
+    fn note_urls_allow_multiple_references_and_deduplicate_per_note() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = ON; CREATE TABLE notes (id INTEGER PRIMARY KEY); CREATE TABLE note_urls (id INTEGER PRIMARY KEY AUTOINCREMENT, note_id INTEGER NOT NULL, url TEXT NOT NULL, title TEXT, created_at TEXT NOT NULL, FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE, UNIQUE(note_id, url));").unwrap();
+        conn.execute("INSERT INTO notes (id) VALUES (1)", []).unwrap();
+        let urls = vec![
+            NoteUrlInput { url: "https://example.com/a".into(), title: Some("Primeiro título".into()), created_at: None },
+            NoteUrlInput { url: "https://example.com/b".into(), title: None, created_at: None },
+            NoteUrlInput { url: "https://example.com/a".into(), title: Some("Título atualizado".into()), created_at: None },
+        ];
+        let saved = insert_note_urls(&conn, 1, &urls).unwrap();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(saved[0].title.as_deref(), Some("Título atualizado"));
+    }
+
+    #[test]
+    fn android_sync_marks_source_without_changing_idempotency() {
+        let conn = sync_test_connection();
+        let (id, inserted) = insert_synced_note(&conn, "android-source", "texto", "celular", "2026-01-01T00:00:00Z").unwrap();
+        assert!(inserted);
+        let source: String = conn.query_row("SELECT source FROM notes WHERE id = ?1", params![id], |row| row.get(0)).unwrap();
+        assert_eq!(source, "android");
+    }
+
+    #[test]
     fn sync_accepts_new_memory_with_cell_capture_timestamp() {
         let conn = sync_test_connection();
         let (accepted, inserted) =
