@@ -568,7 +568,10 @@ fn insert_synced_note(
     Ok((conn.last_insert_rowid(), true))
 }
 
-fn insert_browser_capture(conn: &mut Connection, request: BrowserCaptureRequest) -> Result<(i64, bool), String> {
+fn insert_browser_capture(
+    conn: &mut Connection,
+    request: BrowserCaptureRequest,
+) -> Result<(i64, bool), String> {
     let client_id = request.client_id.unwrap_or_default().trim().to_string();
     if Uuid::parse_str(&client_id).is_err() {
         return Err("client_id deve ser um UUID valido".to_string());
@@ -584,7 +587,11 @@ fn insert_browser_capture(conn: &mut Connection, request: BrowserCaptureRequest)
 
     let source_title = request.source_title.unwrap_or_default().trim().to_string();
     let content = request.content.unwrap_or_default().trim().to_string();
-    let content = if content.is_empty() { source_title.clone() } else { content };
+    let content = if content.is_empty() {
+        source_title.clone()
+    } else {
+        content
+    };
     if content.is_empty() {
         return Err("A captura precisa de um texto ou titulo".to_string());
     }
@@ -596,23 +603,28 @@ fn insert_browser_capture(conn: &mut Connection, request: BrowserCaptureRequest)
     if urls.is_empty() {
         return Err("A captura precisa conter ao menos uma URL".to_string());
     }
-    if urls.len() == 1 && urls[0].title.as_deref().unwrap_or("").trim().is_empty() && !source_title.is_empty() {
+    if urls.len() == 1
+        && urls[0].title.as_deref().unwrap_or("").trim().is_empty()
+        && !source_title.is_empty()
+    {
         urls[0].title = Some(source_title);
     }
 
     let tags = request.tags.unwrap_or_default().trim().to_string();
     let created_at = Utc::now().to_rfc3339();
-    let tx = conn.transaction().map_err(|e| format!("Nao foi possivel iniciar captura: {e}"))?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Nao foi possivel iniciar captura: {e}"))?;
     tx.execute(
         "INSERT INTO notes (content, embedding, tags, pinned, reminder_at, created_at, updated_at, client_id, source) VALUES (?1, '[]', ?2, 0, NULL, ?3, ?3, ?4, 'browser')",
         params![content, tags, created_at, client_id],
     ).map_err(|error| format!("Nao foi possivel salvar captura do navegador: {error}"))?;
     let note_id = tx.last_insert_rowid();
     insert_note_urls(&tx, note_id, &urls)?;
-    tx.commit().map_err(|e| format!("Nao foi possivel confirmar captura: {e}"))?;
+    tx.commit()
+        .map_err(|e| format!("Nao foi possivel confirmar captura: {e}"))?;
     Ok((note_id, true))
 }
-
 
 /// Valida e persiste um lote já desserializado. Itens inválidos (client_id
 /// vazio, conteúdo vazio) são ignorados sem abortar o resto — falha parcial
@@ -844,7 +856,10 @@ fn handle_sync_connection(
                 } else if method == "OPTIONS" {
                     browser_capture_response("204 No Content", "")
                 } else if method != "POST" {
-                    browser_capture_response("405 Method Not Allowed", r#"{"error":"method not allowed"}"#)
+                    browser_capture_response(
+                        "405 Method Not Allowed",
+                        r#"{"error":"method not allowed"}"#,
+                    )
                 } else if authorization != browser_token {
                     browser_capture_response("401 Unauthorized", r#"{"error":"unauthorized"}"#)
                 } else {
@@ -858,7 +873,10 @@ fn handle_sync_connection(
                                     let body = serde_json::to_string(&BrowserCaptureResponse {
                                         accepted: true,
                                         note_id,
-                                    }).unwrap_or_else(|_| r#"{"accepted":false,"note_id":0}"#.to_string());
+                                    })
+                                    .unwrap_or_else(|_| {
+                                        r#"{"accepted":false,"note_id":0}"#.to_string()
+                                    });
                                     browser_capture_response("200 OK", &body)
                                 }
                                 Err(error) => {
@@ -866,7 +884,10 @@ fn handle_sync_connection(
                                     browser_capture_response("400 Bad Request", &body)
                                 }
                             },
-                            Err(_) => browser_capture_response("503 Service Unavailable", r#"{"error":"database busy"}"#),
+                            Err(_) => browser_capture_response(
+                                "503 Service Unavailable",
+                                r#"{"error":"database busy"}"#,
+                            ),
                         },
                         Err(_) => browser_capture_response("400 Bad Request", r#"{"error":"invalid body"}"#),
                     }
@@ -893,7 +914,10 @@ fn handle_sync_connection(
                                     .unwrap_or_else(|_| r#"{"accepted":[]}"#.to_string());
                                 sync_response("200 OK", &body)
                             }
-                            Err(_) => sync_response("503 Service Unavailable", r#"{"error":"database busy"}"#),
+                            Err(_) => sync_response(
+                                "503 Service Unavailable",
+                                r#"{"error":"database busy"}"#,
+                            ),
                         },
                         None => sync_response("400 Bad Request", r#"{"error":"invalid body"}"#),
                     }
@@ -921,7 +945,13 @@ fn handle_sync_connection(
 /// AppHandle é Send + Sync por desenho do Tauri (padrão já usado no monorepo:
 /// comfyui-scanner e midi_mp3_converter emitem de threads de trabalho).
 /// Limitação consciente: sync funciona com o app desktop aberto.
-fn spawn_sync_server(db: Arc<Mutex<Connection>>, port: u16, token: String, browser_token: String, app: AppHandle) {
+fn spawn_sync_server(
+    db: Arc<Mutex<Connection>>,
+    port: u16,
+    token: String,
+    browser_token: String,
+    app: AppHandle,
+) {
     thread::spawn(move || {
         let listener = match bind_sync_listener(port) {
             Ok(listener) => listener,
@@ -955,7 +985,14 @@ fn serve_sync_connections(
                 let peer_addr = stream
                     .peer_addr()
                     .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
-                handle_sync_connection(stream, peer_addr, db, token, browser_token, notify_new_notes);
+                handle_sync_connection(
+                    stream,
+                    peer_addr,
+                    db,
+                    token,
+                    browser_token,
+                    notify_new_notes,
+                );
             }
             Err(error) => eprintln!("[sync] erro de conexao: {error}"),
         }
@@ -2119,7 +2156,9 @@ mod tests {
         let thread_db = db.clone();
         let thread_token = token.clone();
         let browser_token = "token-browser-teste".to_string();
-        thread::spawn(move || serve_sync_connections(listener, &thread_db, &thread_token, &browser_token, &notify));
+        thread::spawn(move || {
+            serve_sync_connections(listener, &thread_db, &thread_token, &browser_token, &notify)
+        });
         (addr, db, token)
     }
 
@@ -2188,7 +2227,9 @@ mod tests {
         let (addr, db, _android_token) = sync_e2e_server();
         let preflight = browser_e2e_options(&addr);
         assert!(preflight.starts_with("HTTP/1.1 204"));
-        assert!(preflight.to_ascii_lowercase().contains("access-control-allow-origin: *"));
+        assert!(preflight
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin: *"));
         assert!(preflight.to_ascii_lowercase().contains("access-control-allow-headers: authorization, content-type"));
 
         let body = r#"{"client_id":"550e8400-e29b-41d4-a716-446655440000","content":"Resumo da página","source_title":"Artigo de teste","tags":"web, leitura","urls":[{"url":"https://example.com/artigo","title":"Artigo de teste"}]}"#;
@@ -2197,7 +2238,9 @@ mod tests {
 
         let response = browser_e2e_post(&addr, "token-browser-teste", body);
         assert!(response.starts_with("HTTP/1.1 200"));
-        assert!(response.to_ascii_lowercase().contains("access-control-allow-origin: *"));
+        assert!(response
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin: *"));
         let response_body = response.split("\r\n\r\n").nth(1).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(response_body).unwrap();
         assert_eq!(parsed["accepted"], true);
@@ -2205,14 +2248,22 @@ mod tests {
 
         {
             let conn = db.lock().unwrap();
-            let (content, source): (String, String) = conn.query_row(
-                "SELECT content, source FROM notes WHERE id = 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            ).unwrap();
+            let (content, source): (String, String) = conn
+                .query_row(
+                    "SELECT content, source FROM notes WHERE id = 1",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
             assert_eq!(content, "Resumo da página");
             assert_eq!(source, "browser");
-            let url_count: i64 = conn.query_row("SELECT COUNT(*) FROM note_urls WHERE note_id = 1", [], |row| row.get(0)).unwrap();
+            let url_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM note_urls WHERE note_id = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
             assert_eq!(url_count, 1);
         }
 
