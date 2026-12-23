@@ -423,6 +423,11 @@ fn insert_note_urls(
         if url.is_empty() {
             continue;
         }
+        if !(url.starts_with("http://") || url.starts_with("https://"))
+            || url.chars().any(char::is_whitespace)
+        {
+            return Err(format!("URL invalida: {url}"));
+        }
         let created_at = item
             .created_at
             .clone()
@@ -873,9 +878,10 @@ fn search_notes_text(
 
     let mut statement = conn
         .prepare(
-            "SELECT DISTINCT n.id, n.content, n.embedding, COALESCE(n.tags, ''), COALESCE(n.pinned, 0), n.reminder_at, n.created_at, n.updated_at, COALESCE(n.source, 'manual')
-             FROM notes n LEFT JOIN note_urls u ON u.note_id = n.id
-             WHERE LOWER(n.content) LIKE ?1 OR LOWER(n.tags) LIKE ?1 OR LOWER(u.url) LIKE ?1 OR LOWER(COALESCE(u.title, '')) LIKE ?1
+            "SELECT n.id, n.content, n.embedding, COALESCE(n.tags, ''), COALESCE(n.pinned, 0), n.reminder_at, n.created_at, n.updated_at, COALESCE(n.source, 'manual')
+             FROM notes n
+             WHERE LOWER(n.content) LIKE ?1 OR LOWER(n.tags) LIKE ?1
+                OR EXISTS (SELECT 1 FROM note_urls u WHERE u.note_id = n.id AND (LOWER(u.url) LIKE ?1 OR LOWER(COALESCE(u.title, '')) LIKE ?1))
              ORDER BY n.pinned DESC, n.id DESC LIMIT ?2",
         )
         .map_err(|error| format!("Nao foi possivel preparar busca por texto: {error}"))?;
@@ -993,9 +999,11 @@ fn update_note(
     tx.execute("UPDATE notes SET content = ?1, embedding = ?2, tags = ?3, pinned = ?4, reminder_at = ?5, updated_at = ?6 WHERE id = ?7",
         params![content, embedding, tags_val, pinned_val, reminder_at, updated_at, id])
         .map_err(|error| format!("Nao foi possivel atualizar a nota: {error}"))?;
-    tx.execute("DELETE FROM note_urls WHERE note_id = ?1", params![id])
-        .map_err(|e| format!("Nao foi possivel substituir URLs da nota: {e}"))?;
-    insert_note_urls(&tx, id, &urls.unwrap_or_default())?;
+    if let Some(urls) = urls {
+        tx.execute("DELETE FROM note_urls WHERE note_id = ?1", params![id])
+            .map_err(|e| format!("Nao foi possivel substituir URLs da nota: {e}"))?;
+        insert_note_urls(&tx, id, &urls)?;
+    }
     tx.commit()
         .map_err(|e| format!("Nao foi possivel confirmar atualizacao: {e}"))?;
     Ok(())

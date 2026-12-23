@@ -56,7 +56,7 @@ export async function updateNote(
   tags = '',
   pinned = false,
   reminder_at: string | null = null,
-  urls: NoteUrlInput[] = [],
+  urls?: NoteUrlInput[],
 ): Promise<void> {
   await invoke('update_note', {
     id,
@@ -65,7 +65,7 @@ export async function updateNote(
     tags,
     pinned,
     reminderAt: reminder_at,
-    urls,
+    ...(urls !== undefined ? { urls } : {}),
   });
 }
 

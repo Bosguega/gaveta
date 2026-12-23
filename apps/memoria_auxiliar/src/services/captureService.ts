@@ -56,18 +56,17 @@ export function prepareCapture(
   }
 
   if (detectUrls) {
-    const matches = [...content.matchAll(/https?:\/\/[^\s<>"'\x60]+/gi)];
-    for (const match of matches) {
-      const candidate = cleanDetectedUrl(match[0]);
-      if (candidate) addUrl(candidate);
-    }
-    content = content.replace(/https?:\/\/[^\s<>"'\x60]+/gi, ' ');
+    content = content.replace(/https?:\/\/[^\s<>"'\x60]+/gi, (match) => {
+      const candidate = cleanDetectedUrl(match);
+      return candidate && addUrl(candidate) ? ' ' : match;
+    });
     // Evita deixar um link Markdown vazio depois de retirar a URL.
     content = content.replace(/\[([^\]]*)\]\(\s*\)/g, '$1');
     content = content.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
   }
 
-  const hashtagMatches = rawContent.match(/#[\wÀ-ÿ-]+/g) ?? [];
+  const hashtagSource = rawContent.replace(/https?:\/\/[^\s<>"'\x60]+/gi, ' ');
+  const hashtagMatches = hashtagSource.match(/#[\wÀ-ÿ-]+/g) ?? [];
   const manualTags = rawTags.split(',').map((tag) => tag.trim().toLowerCase()).filter(Boolean);
   const automaticTags = hashtagMatches.map((tag) => tag.slice(1).toLowerCase());
   const tags = [...new Set([...manualTags, ...automaticTags])].join(', ');
