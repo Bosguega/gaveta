@@ -236,6 +236,29 @@ fn database_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("memoria_auxiliar.sqlite"))
 }
 
+fn ensure_note_metadata_schema(connection: &Connection) -> Result<(), String> {
+    // Notas antigas recebem origem manual; nenhum conteúdo ou embedding é reescrito.
+    let _ = connection.execute(
+        "ALTER TABLE notes ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'",
+        [],
+    );
+    connection
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS note_urls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                note_id INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE,
+                UNIQUE(note_id, url)
+            );
+            CREATE INDEX IF NOT EXISTS idx_note_urls_note_id ON note_urls(note_id);",
+        )
+        .map_err(|error| format!("Nao foi possivel inicializar referencias de notas: {error}"))?;
+    Ok(())
+}
+
 fn open_and_migrate_database(app: &tauri::AppHandle) -> Result<Connection, String> {
     let path = database_path(app)?;
     let connection = Connection::open(path)
@@ -256,17 +279,6 @@ fn open_and_migrate_database(app: &tauri::AppHandle) -> Result<Connection, Strin
                 updated_at TEXT,
                 source TEXT NOT NULL DEFAULT 'manual'
             );
-            CREATE TABLE IF NOT EXISTS note_urls (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                note_id INTEGER NOT NULL,
-                url TEXT NOT NULL,
-                title TEXT,
-                created_at TEXT NOT NULL,
-                FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE,
-                UNIQUE(note_id, url)
-            );
-            CREATE INDEX IF NOT EXISTS idx_note_urls_note_id ON note_urls(note_id);
-
             CREATE TABLE IF NOT EXISTS embedding_cache (
                 hash TEXT PRIMARY KEY,
                 embedding TEXT NOT NULL,
@@ -298,14 +310,11 @@ fn open_and_migrate_database(app: &tauri::AppHandle) -> Result<Connection, Strin
         .map_err(|error| format!("Nao foi possivel inicializar o banco: {error}"))?;
 
     // Migrations for existing databases
+    ensure_note_metadata_schema(&connection)?;
     let _ = connection.execute("ALTER TABLE notes ADD COLUMN tags TEXT DEFAULT ''", []);
     let _ = connection.execute("ALTER TABLE notes ADD COLUMN pinned INTEGER DEFAULT 0", []);
     let _ = connection.execute("ALTER TABLE notes ADD COLUMN reminder_at TEXT", []);
     let _ = connection.execute("ALTER TABLE notes ADD COLUMN updated_at TEXT", []);
-    let _ = connection.execute(
-        "ALTER TABLE notes ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'",
-        [],
-    );
     // client_id: identidade da memória criada no celular (UUID gerado na
     // captura). Nullable para não afetar notas antigas nem as criadas no PC;
     // o índice único garante a idempotência dos reenvios. Sem origin,
@@ -702,7 +711,7 @@ fn sync_port_for(config: &HashMap<String, String>) -> u16 {
 
 fn browser_capture_response(status: &str, body: &str) -> Vec<u8> {
     format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Max-Age: 600\r\nVary: Origin\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Private-Network: true\r\nAccess-Control-Max-Age: 600\r\nVary: Origin\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(), body
     )
     .into_bytes()
@@ -1949,6 +1958,50 @@ mod tests {
     }
 
     #[test]
+    fn note_metadata_migration_preserves_legacy_content_and_embeddings() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             CREATE TABLE notes (
+                id INTEGER PRIMARY KEY,
+                content TEXT NOT NULL,
+                embedding TEXT NOT NULL,
+                tags TEXT DEFAULT '',
+                pinned INTEGER DEFAULT 0,
+                reminder_at TEXT,
+                created_at TEXT,
+                updated_at TEXT
+             );
+             INSERT INTO notes (id, content, embedding, created_at)
+             VALUES (1, 'nota antiga', '[0.1,0.2]', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+
+        ensure_note_metadata_schema(&conn).unwrap();
+
+        let (source, embedding): (String, String) = conn
+            .query_row(
+                "SELECT source, embedding FROM notes WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(source, "manual");
+        assert_eq!(embedding, "[0.1,0.2]");
+
+        conn.execute(
+            "INSERT INTO note_urls (note_id, url, created_at) VALUES (1, 'https://example.com', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM notes WHERE id = 1", []).unwrap();
+        let remaining_urls: i64 = conn
+            .query_row("SELECT COUNT(*) FROM note_urls", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining_urls, 0);
+    }
+
+    #[test]
     fn legacy_note_backup_defaults_to_manual_source_and_no_urls() {
         let json = r#"{"id":1,"content":"nota antiga","embedding":"[]","tags":"","pinned":false,"reminder_at":null,"created_at":"2026-01-01T00:00:00Z","updated_at":null}"#;
         let note: Note = serde_json::from_str(json).unwrap();
@@ -2191,7 +2244,7 @@ mod tests {
     fn browser_e2e_options(addr: &std::net::SocketAddr) -> String {
         use std::io::{Read, Write};
         let mut stream = std::net::TcpStream::connect(addr).unwrap();
-        let request = "OPTIONS /capture HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://test\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization,content-type\r\nConnection: close\r\n\r\n";
+        let request = "OPTIONS /capture HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: chrome-extension://test\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization,content-type\r\nAccess-Control-Request-Private-Network: true\r\nConnection: close\r\n\r\n";
         stream.write_all(request.as_bytes()).unwrap();
         let mut response = Vec::new();
         stream.read_to_end(&mut response).unwrap();
@@ -2230,6 +2283,9 @@ mod tests {
         assert!(preflight
             .to_ascii_lowercase()
             .contains("access-control-allow-origin: *"));
+        assert!(preflight
+            .to_ascii_lowercase()
+            .contains("access-control-allow-private-network: true"));
         assert!(preflight.to_ascii_lowercase().contains("access-control-allow-headers: authorization, content-type"));
 
         let body = r#"{"client_id":"550e8400-e29b-41d4-a716-446655440000","content":"Resumo da página","source_title":"Artigo de teste","tags":"web, leitura","urls":[{"url":"https://example.com/artigo","title":"Artigo de teste"}]}"#;

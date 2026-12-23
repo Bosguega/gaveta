@@ -78,19 +78,6 @@ function setQuickReminder(preset: 'today18' | 'tomorrow09' | 'in3days') {
   reminder.value = d.toISOString().slice(0, 16);
 }
 
-function validateContent(value: string): string {
-  const trimmed = value.trim();
-  if (!trimmed) {
-    return 'A nota não pode estar vazia.';
-  }
-  if (trimmed.length < 3) {
-    return 'A nota deve ter pelo menos 3 caracteres.';
-  }
-  if (trimmed.length > 5000) {
-    return 'A nota deve ter no máximo 5000 caracteres.';
-  }
-  return '';
-}
 
 async function submit() {
   const value = content.value.trim();
@@ -98,21 +85,10 @@ async function submit() {
     error.value = 'Informe um conteúdo ou pelo menos uma URL.';
     return;
   }
-  if (value) {
-    const validationError = validateContent(value);
-    if (validationError) {
-      error.value = validationError;
-      return;
-    }
-  }
-
-  // Combine manual tags and auto #tags
-  const manualTagList = tags.value.split(',').map(t => t.trim().toLowerCase()).filter(Boolean);
-  const combinedTags = [...new Set([...manualTagList, ...autoTags.value])].join(', ');
-
   const pinned = notesStore.editingNote?.pinned ?? false;
 
-  const saved = await props.onSave(value, combinedTags, pinned, reminder.value, detectUrls.value, urlsText.value);
+  // A normalização e validação ficam centralizadas no serviço de captura.
+  const saved = await props.onSave(value, tags.value, pinned, reminder.value, detectUrls.value, urlsText.value);
   if (!saved) {
     error.value = 'Não foi possível salvar. O conteúdo continua disponível para tentar novamente.';
     return;

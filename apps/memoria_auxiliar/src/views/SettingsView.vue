@@ -59,6 +59,7 @@ async function updateAutoDetectUrls(event: Event) {
     await tauriStore.set('auto_detect_urls', String(enabled));
     showToast(enabled ? 'Detecção automática de URLs ativada.' : 'Detecção automática de URLs desativada.', 'success');
   } catch (error) {
+    notesStore.autoDetectUrls = !enabled;
     console.error('Não foi possível salvar a preferência de URLs:', error);
     showToast('Não foi possível salvar a configuração.', 'error');
   }
