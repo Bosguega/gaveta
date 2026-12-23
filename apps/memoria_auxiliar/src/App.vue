@@ -254,17 +254,19 @@ onMounted(async () => {
         const token = reloadNotesGate.begin()
         let fresh = await listNotes()
         if (!reloadNotesGate.isCurrent(token)) return
+        notesStore.notes = fresh
 
         // Capturas do navegador entram sem embedding para o ACK não depender
         // do llama-server. A interface tenta gerar os vetores pelo serviço local.
         const browserNotes = fresh.filter(note => note.source === 'browser')
         if (browserNotes.length) {
             const result = await reindexNotes(browserNotes)
-            if (result.reindexed > 0) fresh = await listNotes()
-            if (!reloadNotesGate.isCurrent(token)) return
+            if (result.reindexed > 0) {
+                fresh = await listNotes()
+                if (!reloadNotesGate.isCurrent(token)) return
+                notesStore.notes = fresh
+            }
         }
-
-        notesStore.notes = fresh
         const count = typeof event.payload === 'number' ? event.payload : 0
         showToast(
             count > 0 ? `${count} nova(s) memória(s) recebida(s).` : 'Novas memórias recebidas.',
