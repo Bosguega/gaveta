@@ -62,7 +62,8 @@ export function prepareCapture(
     });
     // Evita deixar um link Markdown vazio depois de retirar a URL.
     content = content.replace(/\[([^\]]*)\]\(\s*\)/g, '$1');
-    content = content.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    content = content.replace(/[ \t]{2,}/g, ' ').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    content = content.replace(/\s+(?:e|and|or)\s*$/i, '').trim();
   }
 
   const hashtagSource = rawContent.replace(/https?:\/\/[^\s<>"'\x60]+/gi, ' ');

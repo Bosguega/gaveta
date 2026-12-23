@@ -51,6 +51,9 @@ jobs:
       - name: Build shared package (device-mode-core)
         run: pnpm --filter @bosguega/device-mode-core build
 
+      - name: Test app (memoria-auxiliar)
+        run: pnpm --filter memoria-auxiliar test
+
       - name: Build app (memoria-auxiliar)
         run: pnpm --filter memoria-auxiliar build
 
