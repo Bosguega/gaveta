@@ -36,7 +36,7 @@ fn default_note_source() -> String { "manual".to_string() }
 pub struct NoteUrl { pub id: i64, pub url: String, pub title: Option<String>, pub created_at: String }
 
 #[derive(Deserialize)]
-pub struct NoteUrlInput { pub url: String, pub title: Option<String> }
+pub struct NoteUrlInput { pub url: String, pub title: Option<String>, pub created_at: Option<String> }
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct ChatSession {
@@ -405,7 +405,7 @@ fn insert_note_urls(conn: &Connection, note_id: i64, urls: &[NoteUrlInput]) -> R
     for item in urls {
         let url = item.url.trim();
         if url.is_empty() { continue; }
-        let created_at = Utc::now().to_rfc3339();
+        let created_at = item.created_at.clone().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| Utc::now().to_rfc3339());
         conn.execute("INSERT INTO note_urls (note_id, url, title, created_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(note_id, url) DO UPDATE SET title = excluded.title",
             params![note_id, url, item.title.as_deref().map(str::trim).filter(|v| !v.is_empty()), created_at])
             .map_err(|error| format!("Nao foi possivel salvar URL da nota: {error}"))?;
@@ -970,7 +970,8 @@ fn import_notes_json(state: tauri::State<DbState>, json_data: String) -> Result<
     let notes: Vec<Note> = serde_json::from_str(&json_data)
         .map_err(|error| format!("JSON de importação inválido: {error}"))?;
 
-    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    let mut conn = state.0.lock().map_err(|e| e.to_string())?;
+    let tx = conn.transaction().map_err(|e| format!("Nao foi possivel iniciar importacao: {e}"))?;
     let mut imported = 0;
 
     for note in notes {
@@ -982,17 +983,16 @@ fn import_notes_json(state: tauri::State<DbState>, json_data: String) -> Result<
         let updated_at = note.updated_at.unwrap_or_else(|| created_at.clone());
         let pinned_val = if note.pinned { 1 } else { 0 };
 
-        let res = conn.execute(
+        tx.execute(
             "INSERT INTO notes (content, embedding, tags, pinned, reminder_at, created_at, updated_at, source) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![note.content, note.embedding, note.tags, pinned_val, note.reminder_at, created_at, updated_at, if note.source.trim().is_empty() { "manual" } else { &note.source }],
-        );
-        if res.is_ok() {
-            let id = conn.last_insert_rowid();
-            let url_inputs = note.urls.iter().map(|item| NoteUrlInput { url: item.url.clone(), title: item.title.clone() }).collect::<Vec<_>>();
-            if insert_note_urls(&conn, id, &url_inputs).is_ok() { imported += 1; }
-        }
+        ).map_err(|error| format!("Nao foi possivel importar nota: {error}"))?;
+        let id = tx.last_insert_rowid();
+        let url_inputs = note.urls.iter().map(|item| NoteUrlInput { url: item.url.clone(), title: item.title.clone(), created_at: Some(item.created_at.clone()) }).collect::<Vec<_>>();
+        insert_note_urls(&tx, id, &url_inputs)?;
+        imported += 1;
     }
-
+    tx.commit().map_err(|e| format!("Nao foi possivel confirmar importacao: {e}"))?;
     Ok(imported)
 }
 
@@ -1650,7 +1650,8 @@ mod tests {
                 reminder_at TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT,
-                client_id TEXT
+                client_id TEXT,
+                source TEXT NOT NULL DEFAULT 'manual'
             );
             CREATE UNIQUE INDEX idx_notes_client_id ON notes(client_id);
             ",

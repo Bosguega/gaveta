@@ -10,6 +10,7 @@ export interface NoteUrl {
 export interface NoteUrlInput {
   url: string;
   title?: string | null;
+  created_at?: string;
 }
 
 export interface Note {
