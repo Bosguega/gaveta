@@ -2351,7 +2351,7 @@ mod tests {
 
     #[test]
     fn browser_capture_preflight_and_idempotent_post_work_with_separate_token() {
-        let (addr, db, _android_token) = sync_e2e_server();
+        let (addr, db, android_token) = sync_e2e_server();
         let preflight = browser_e2e_options(&addr);
         assert!(preflight.starts_with("HTTP/1.1 204"));
         assert!(preflight
@@ -2365,8 +2365,12 @@ mod tests {
             .contains("access-control-allow-headers: authorization, content-type"));
 
         let body = r#"{"client_id":"550e8400-e29b-41d4-a716-446655440000","content":"Resumo da página","source_title":"Artigo de teste","tags":"web, leitura","urls":[{"url":"https://example.com/artigo","title":"Artigo de teste"}]}"#;
-        let unauthorized = browser_e2e_post(&addr, "token-android-nao-serve", body);
+        let unauthorized = browser_e2e_post(&addr, &android_token, body);
         assert!(unauthorized.starts_with("HTTP/1.1 401"));
+
+        let browser_token_cannot_sync =
+            sync_e2e_post(&addr, "token-browser-teste", r#"{"memories":[]}"#);
+        assert!(browser_token_cannot_sync.starts_with("HTTP/1.1 401"));
 
         let response = browser_e2e_post(&addr, "token-browser-teste", body);
         assert!(response.starts_with("HTTP/1.1 200"));
