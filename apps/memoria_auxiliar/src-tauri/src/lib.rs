@@ -1048,15 +1048,13 @@ fn list_notes(state: tauri::State<DbState>) -> Result<Vec<Note>, String> {
     Ok(notes)
 }
 
-#[tauri::command]
-fn search_notes_text(
-    state: tauri::State<DbState>,
-    query: String,
-    limit: Option<usize>,
+fn search_notes_text_in_db(
+    conn: &Connection,
+    query: &str,
+    limit: usize,
 ) -> Result<Vec<Note>, String> {
-    let conn = state.0.lock().map_err(|e| e.to_string())?;
     let search_pattern = format!("%{}%", query.trim().to_lowercase());
-    let max_results = limit.unwrap_or(20) as i64;
+    let max_results = limit as i64;
 
     let mut statement = conn
         .prepare(
@@ -1090,11 +1088,20 @@ fn search_notes_text(
 
     let mut notes = notes;
     for note in &mut notes {
-        note.urls = load_note_urls(&conn, note.id)?;
+        note.urls = load_note_urls(conn, note.id)?;
     }
     Ok(notes)
 }
 
+#[tauri::command]
+fn search_notes_text(
+    state: tauri::State<DbState>,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<Note>, String> {
+    let conn = state.0.lock().map_err(|e| e.to_string())?;
+    search_notes_text_in_db(&conn, &query, limit.unwrap_or(20))
+}
 /// Remove a entrada de cache de uma nota excluída, mas apenas quando ela não é
 /// mais referenciada por nenhuma nota existente.
 ///
@@ -2010,6 +2017,26 @@ mod tests {
         let note: Note = serde_json::from_str(json).unwrap();
         assert_eq!(note.source, "manual");
         assert!(note.urls.is_empty());
+    }
+
+    #[test]
+    fn text_search_matches_url_and_title_and_returns_references() {
+        let conn = sync_test_connection();
+        conn.execute(
+            "INSERT INTO notes (id, content, embedding, tags, created_at, source) VALUES (1, 'Anotação salva', '[]', '', '2026-01-01T00:00:00Z', 'browser')",
+            [],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO note_urls (note_id, url, title, created_at) VALUES (1, 'https://example.com/deep-learning', 'Deep Learning', '2026-01-01T00:00:00Z')",
+            [],
+        ).unwrap();
+
+        let by_title = search_notes_text_in_db(&conn, "deep learning", 10).unwrap();
+        let by_url = search_notes_text_in_db(&conn, "example.com", 10).unwrap();
+        assert_eq!(by_title.len(), 1);
+        assert_eq!(by_url.len(), 1);
+        assert_eq!(by_title[0].source, "browser");
+        assert_eq!(by_title[0].urls[0].title.as_deref(), Some("Deep Learning"));
     }
 
     #[test]
