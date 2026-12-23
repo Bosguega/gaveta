@@ -35,7 +35,12 @@ fn default_note_source() -> String {
 }
 
 #[derive(Serialize, Deserialize, Clone)]
-pub struct NoteUrl { pub id: i64, pub url: String, pub title: Option<String>, pub created_at: String }
+pub struct NoteUrl {
+    pub id: i64,
+    pub url: String,
+    pub title: Option<String>,
+    pub created_at: String,
+}
 
 #[derive(Deserialize)]
 pub struct NoteUrlInput { pub url: String, pub title: Option<String>, pub created_at: Option<String> }
@@ -462,7 +467,9 @@ fn save_note(
     urls: Option<Vec<NoteUrlInput>>,
 ) -> Result<Note, String> {
     let mut conn = state.0.lock().map_err(|e| e.to_string())?;
-    let tx = conn.transaction().map_err(|e| format!("Nao foi possivel iniciar transacao: {e}"))?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Nao foi possivel iniciar transacao: {e}"))?;
     let created_at = Utc::now().to_rfc3339();
     let tags_val = tags.unwrap_or_default();
     let pinned_val = if pinned.unwrap_or(false) { 1 } else { 0 };
@@ -976,7 +983,9 @@ fn update_note(
     urls: Option<Vec<NoteUrlInput>>,
 ) -> Result<(), String> {
     let mut conn = state.0.lock().map_err(|e| e.to_string())?;
-    let tx = conn.transaction().map_err(|e| format!("Nao foi possivel iniciar transacao: {e}"))?;
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Nao foi possivel iniciar transacao: {e}"))?;
     let updated_at = Utc::now().to_rfc3339();
     let tags_val = tags.unwrap_or_default();
     let pinned_val = if pinned.unwrap_or(false) { 1 } else { 0 };
@@ -1761,11 +1770,24 @@ mod tests {
     fn note_urls_allow_multiple_references_and_deduplicate_per_note() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch("PRAGMA foreign_keys = ON; CREATE TABLE notes (id INTEGER PRIMARY KEY); CREATE TABLE note_urls (id INTEGER PRIMARY KEY AUTOINCREMENT, note_id INTEGER NOT NULL, url TEXT NOT NULL, title TEXT, created_at TEXT NOT NULL, FOREIGN KEY(note_id) REFERENCES notes(id) ON DELETE CASCADE, UNIQUE(note_id, url));").unwrap();
-        conn.execute("INSERT INTO notes (id) VALUES (1)", []).unwrap();
+        conn.execute("INSERT INTO notes (id) VALUES (1)", [])
+            .unwrap();
         let urls = vec![
-            NoteUrlInput { url: "https://example.com/a".into(), title: Some("Primeiro título".into()), created_at: None },
-            NoteUrlInput { url: "https://example.com/b".into(), title: None, created_at: None },
-            NoteUrlInput { url: "https://example.com/a".into(), title: Some("Título atualizado".into()), created_at: None },
+            NoteUrlInput {
+                url: "https://example.com/a".into(),
+                title: Some("Primeiro título".into()),
+                created_at: None,
+            },
+            NoteUrlInput {
+                url: "https://example.com/b".into(),
+                title: None,
+                created_at: None,
+            },
+            NoteUrlInput {
+                url: "https://example.com/a".into(),
+                title: Some("Título atualizado".into()),
+                created_at: None,
+            },
         ];
         let saved = insert_note_urls(&conn, 1, &urls).unwrap();
         assert_eq!(saved.len(), 2);
@@ -1775,9 +1797,22 @@ mod tests {
     #[test]
     fn android_sync_marks_source_without_changing_idempotency() {
         let conn = sync_test_connection();
-        let (id, inserted) = insert_synced_note(&conn, "android-source", "texto", "celular", "2026-01-01T00:00:00Z").unwrap();
+        let (id, inserted) = insert_synced_note(
+            &conn,
+            "android-source",
+            "texto",
+            "celular",
+            "2026-01-01T00:00:00Z",
+        )
+        .unwrap();
         assert!(inserted);
-        let source: String = conn.query_row("SELECT source FROM notes WHERE id = ?1", params![id], |row| row.get(0)).unwrap();
+        let source: String = conn
+            .query_row(
+                "SELECT source FROM notes WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .unwrap();
         assert_eq!(source, "android");
     }
 
